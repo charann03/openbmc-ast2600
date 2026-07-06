@@ -1,0 +1,582 @@
+From a4123eea45eb2d32896bc3234344625967da40b0 Mon Sep 17 00:00:00 2001
+From: John Chung <john.chung@arm.com>
+Date: Tue, 5 May 2026 17:26:41 -0500
+Subject: [PATCH] Support IPMI USB LSTP Transport
+
+Support IPMI USB LSTP interface based on Open Boot and
+Management Framework specification. Transport tested
+with evb-ast2600-obmf platform with OpenSMA.
+
+HW transport can be selected by meson configure flasg.
+
+Upstream-Status: Pending
+
+Signed-off-by: John Chung <john.chung@arm.com>
+---
+ meson.options                                 |   2 +-
+ transport/lstpbridge/lstpbridge.service       |  15 +
+ transport/lstpbridge/lstpbridged.cpp          | 428 ++++++++++++++++++
+ transport/lstpbridge/meson.build              |  41 ++
+ .../lstpbridge/org.openbmc.HostIpmi.conf      |  24 +
+ transport/meson.build                         |   2 +
+ 6 files changed, 511 insertions(+), 1 deletion(-)
+ create mode 100644 transport/lstpbridge/lstpbridge.service
+ create mode 100644 transport/lstpbridge/lstpbridged.cpp
+ create mode 100644 transport/lstpbridge/meson.build
+ create mode 100644 transport/lstpbridge/org.openbmc.HostIpmi.conf
+
+diff --git a/meson.options b/meson.options
+index 3fea316..4c08d81 100644
+--- a/meson.options
++++ b/meson.options
+@@ -257,7 +257,7 @@ option(
+ option(
+     'transport-implementation',
+     type: 'combo',
+-    choices: ['null', 'serial'],
++    choices: ['null', 'serial', 'lstp'],
+     description: 'transport',
+ )
+ 
+diff --git a/transport/lstpbridge/lstpbridge.service b/transport/lstpbridge/lstpbridge.service
+new file mode 100644
+index 0000000..f7f3aeb
+--- /dev/null
++++ b/transport/lstpbridge/lstpbridge.service
+@@ -0,0 +1,15 @@
++[Unit]
++Description=Phosphor IPMI USB LSTP DBus Bridge
++After=phosphor-ipmi-host.service
++
++[Service]
++Restart=always
++RestartSec=10
++TimeoutStartSec=60
++TimeoutStopSec=60
++ExecStart=/usr/bin/lstpbridged
++SyslogIdentifier=lstpbridged
++
++[Install]
++WantedBy=multi-user.target
++RequiredBy=
+diff --git a/transport/lstpbridge/lstpbridged.cpp b/transport/lstpbridge/lstpbridged.cpp
+new file mode 100644
+index 0000000..7d06227
+--- /dev/null
++++ b/transport/lstpbridge/lstpbridged.cpp
+@@ -0,0 +1,428 @@
++#include <fcntl.h>
++#include <getopt.h>
++#include <linux/ipmi_bmc.h>
++#include <unistd.h>
++
++#include <CLI/CLI.hpp>
++#include <boost/asio/io_context.hpp>
++#include <boost/asio/read.hpp>
++#include <boost/asio/steady_timer.hpp>
++#include <boost/asio/write.hpp>
++#include <boost/system/errc.hpp>
++#include <phosphor-logging/log.hpp>
++#include <sdbusplus/asio/connection.hpp>
++#include <sdbusplus/asio/object_server.hpp>
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <tuple>
++#include <variant>
++#include <vector>
++
++/* Max length of ipmi lstp message included netfn and cmd field */
++constexpr const size_t ipmiLstpPayloadMax = 254;
++constexpr const size_t ipmiLstpMessageRequestMin =
++    3; // Command + NetFu/LUN + IPMI Cmd
++constexpr const size_t ipmiLstpMessageResponseMin =
++    4; // Command + NetFu/LUN + IPMI Cmd + CC
++
++using phosphor::logging::level;
++using phosphor::logging::log;
++
++struct IpmiCmd
++{
++    uint8_t netfn;
++    uint8_t lun;
++    uint8_t cmd;
++};
++
++struct ipmi_lstp_msg_header
++{
++    uint32_t len;
++    uint8_t msg_num;
++} __attribute__((packed));
++
++static constexpr std::string_view devBase = "/dev/ipmi-lstp-mcu";
++
++/* LSTP use IPMI LSTP channel */
++
++/* The timer of driver is set to 15 seconds, need to send
++ * response before timeout occurs
++ */
++static constexpr const unsigned int hostReqTimeout = 14000000;
++
++class LstpChannel
++{
++  public:
++    static constexpr size_t lstpMessageSizeMax =
++        ipmiLstpPayloadMax + sizeof(struct ipmi_lstp_msg_header);
++    size_t ipmiLstpMessageHeaderSize = sizeof(struct ipmi_lstp_msg_header);
++    static constexpr uint8_t netFnShift = 2;
++    static constexpr uint8_t lunMask = (1 << netFnShift) - 1;
++
++    LstpChannel(std::shared_ptr<boost::asio::io_context>& io,
++                std::shared_ptr<sdbusplus::asio::connection>& bus,
++                const std::string& device, bool verbose);
++    bool initOK() const
++    {
++        return dev.is_open();
++    }
++    void channelAbort(const char* msg, const boost::system::error_code& ec);
++    void asyncRead();
++    using IpmiDbusRspType =
++        std::tuple<uint8_t, uint8_t, uint8_t, uint8_t, std::vector<uint8_t>>;
++
++    void afterMethodCall(const boost::system::error_code& ec,
++                         const IpmiDbusRspType& response);
++    void processMessage(const boost::system::error_code& ecRd, size_t rlen);
++    int showNumOfReqNotRsp() const;
++    boost::asio::posix::stream_descriptor dev;
++    IpmiCmd prevReqCmd{};
++    uint8_t messageNumber = 0;
++
++  protected:
++    std::array<uint8_t, lstpMessageSizeMax> xferBuffer{};
++    std::shared_ptr<boost::asio::io_context> io;
++    std::shared_ptr<sdbusplus::asio::connection> bus;
++    std::shared_ptr<sdbusplus::asio::object_server> server;
++    bool verbose;
++    /* This variable is always 0 when a request is responded properly,
++     * any value larger than 0 meaning there is/are request(s) which
++     * not processed properly
++     * */
++    int numberOfReqNotRsp = 0;
++
++    boost::asio::steady_timer rspTimer;
++};
++
++// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
++std::unique_ptr<LstpChannel> lstpchannel = nullptr;
++
++LstpChannel::LstpChannel(std::shared_ptr<boost::asio::io_context>& io,
++                         std::shared_ptr<sdbusplus::asio::connection>& bus,
++                         const std::string& device, bool verbose) :
++    dev(*io), io(io), bus(bus), verbose(verbose), rspTimer(*io)
++{
++    std::string devName(devBase);
++    if (!device.empty())
++    {
++        devName = device;
++    }
++
++    // open device
++    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
++    int fd = open(devName.c_str(), O_RDWR | O_NONBLOCK);
++    if (fd < 0)
++    {
++        std::string msgToLog = "Couldn't open LSTP driver with flags O_RDWR."
++                               " FILENAME=" +
++                               devName + " ERROR=" + strerror(errno);
++        log<level::ERR>(msgToLog.c_str());
++        return;
++    }
++
++    dev.assign(fd);
++
++    asyncRead();
++    // register interfaces...
++    server = std::make_shared<sdbusplus::asio::object_server>(bus);
++    std::shared_ptr<sdbusplus::asio::dbus_interface> iface =
++        server->add_interface("/xyz/openbmc_project/Ipmi/Channel/ipmi_lstp",
++                              "xyz.openbmc_project.Ipmi.Channel.ipmi_lstp");
++    iface->initialize();
++}
++
++void LstpChannel::channelAbort(const char* msg,
++                               const boost::system::error_code& ec)
++{
++    std::string msgToLog = std::string(msg) + " ERROR=" + ec.message();
++    log<level::ERR>(msgToLog.c_str());
++    // bail; maybe a restart from systemd can clear the error
++    io->stop();
++}
++
++void LstpChannel::asyncRead()
++{
++    boost::asio::async_read(
++        dev, boost::asio::buffer(xferBuffer, xferBuffer.size()),
++        boost::asio::transfer_at_least(2),
++        [this](const boost::system::error_code& ec, size_t rlen) {
++            processMessage(ec, rlen);
++        });
++}
++
++int LstpChannel::showNumOfReqNotRsp() const
++{
++    return numberOfReqNotRsp;
++}
++
++void rspTimerHandler(const boost::system::error_code& ec)
++{
++    if (ec == boost::asio::error::operation_aborted)
++    {
++        return;
++    }
++    std::vector<uint8_t> rsp;
++    constexpr uint8_t ccResponseNotAvailable = 0xce;
++    IpmiCmd& prevReqCmd = lstpchannel->prevReqCmd;
++    rsp.resize(lstpchannel->ipmiLstpMessageHeaderSize + sizeof(prevReqCmd.cmd) +
++               sizeof(prevReqCmd.netfn) + sizeof(ccResponseNotAvailable));
++    std::string msgToLog =
++        "timeout, send response to keep host alive"
++        " netfn=" +
++        std::to_string(prevReqCmd.netfn) +
++        " lun=" + std::to_string(prevReqCmd.lun) +
++        " cmd=" + std::to_string(prevReqCmd.cmd) +
++        " cc=" + std::to_string(ccResponseNotAvailable) +
++        " numberOfReqNotRsp=" +
++        std::to_string(lstpchannel->showNumOfReqNotRsp());
++    log<level::INFO>(msgToLog.c_str());
++
++    struct ipmi_lstp_msg_header* lstp_ptr =
++        reinterpret_cast<struct ipmi_lstp_msg_header*>(rsp.data());
++    lstp_ptr->len = ipmiLstpMessageResponseMin;
++    lstp_ptr->msg_num = lstpchannel->messageNumber;
++
++    rsp[lstpchannel->ipmiLstpMessageHeaderSize] = 0; // Send IPMI Message
++    rsp[lstpchannel->ipmiLstpMessageHeaderSize + 1] =
++        ((prevReqCmd.netfn + 1) << LstpChannel::netFnShift) |
++        (prevReqCmd.lun & LstpChannel::lunMask);
++    rsp[lstpchannel->ipmiLstpMessageHeaderSize + 2] = prevReqCmd.cmd;
++    rsp[lstpchannel->ipmiLstpMessageHeaderSize + 3] = ccResponseNotAvailable;
++
++    boost::system::error_code ecWr;
++
++    size_t wlen =
++        boost::asio::write(lstpchannel->dev, boost::asio::buffer(rsp), ecWr);
++    if (ecWr || wlen != rsp.size())
++    {
++        msgToLog =
++            "Failed to send lstp respond message:"
++            " size=" +
++            std::to_string(wlen) + " expect=" + std::to_string(rsp.size()) +
++            " error=" + ecWr.message() +
++            " netfn=" + std::to_string(prevReqCmd.netfn + 1) +
++            " lun=" + std::to_string(prevReqCmd.lun) + " cmd=" +
++            std::to_string(rsp[lstpchannel->ipmiLstpMessageHeaderSize + 1]) +
++            " cc=" + std::to_string(ccResponseNotAvailable);
++        log<level::ERR>(msgToLog.c_str());
++    }
++}
++
++void LstpChannel::afterMethodCall(const boost::system::error_code& ec,
++                                  const IpmiDbusRspType& response)
++{
++    std::vector<uint8_t> rsp;
++    const auto& [netfn, lun, cmd, cc, payload] = response;
++    numberOfReqNotRsp--;
++    if (ec)
++    {
++        std::string msgToLog =
++            "lstp<->ipmid bus error:"
++            " netfn=" +
++            std::to_string(netfn) + " lun=" + std::to_string(lun) +
++            " cmd=" + std::to_string(cmd) + " error=" + ec.message();
++        log<level::ERR>(msgToLog.c_str());
++        /* if dbusTimeout, just return and do not send any response
++         * to let host continue with other commands, response here
++         * is potentially make the response duplicated
++         * */
++        return;
++    }
++
++    if ((prevReqCmd.netfn != (netfn - 1) || prevReqCmd.lun != lun ||
++         prevReqCmd.cmd != cmd) ||
++        ((prevReqCmd.netfn == (netfn - 1) && prevReqCmd.lun == lun &&
++          prevReqCmd.cmd == cmd) &&
++         numberOfReqNotRsp != 0))
++    {
++        /* Only send response to the last request command to void
++         * duplicated response which makes host driver confused and
++         * failed to create interface
++         *
++         * Drop responses which are (1) different from the request
++         * (2) parameters are the same as request but handshake flow
++         * are in duplicated request state
++         * */
++        if (verbose)
++        {
++            std::string msgToLog =
++                "Drop lstp respond message with"
++                " len=" +
++                std::to_string(payload.size() + 4) +
++                " netfn=" + std::to_string(netfn) +
++                " lun=" + std::to_string(lun) + " cmd=" + std::to_string(cmd) +
++                " cc=" + std::to_string(cc) +
++                " numberOfReqNotRsp=" + std::to_string(numberOfReqNotRsp);
++            log<level::INFO>(msgToLog.c_str());
++        }
++        return;
++    }
++
++    rsp.resize(ipmiLstpMessageHeaderSize + ipmiLstpMessageResponseMin +
++               payload.size());
++
++    // write the response
++    auto rspIter = rsp.begin();
++    struct ipmi_lstp_msg_header* lstp_ptr =
++        reinterpret_cast<struct ipmi_lstp_msg_header*>(rsp.data());
++    lstp_ptr->len = payload.size() + ipmiLstpMessageResponseMin;
++    lstp_ptr->msg_num = messageNumber;
++
++    rspIter[ipmiLstpMessageHeaderSize] = 0x0; // Send IPMI Message
++    rspIter[ipmiLstpMessageHeaderSize + 1] =
++        (netfn << netFnShift) | (lun & lunMask);
++    rspIter[ipmiLstpMessageHeaderSize + 2] = cmd;
++    rspIter[ipmiLstpMessageHeaderSize + 3] = cc;
++    if (static_cast<unsigned int>(!payload.empty()) != 0U)
++    {
++        std::copy(payload.cbegin(), payload.cend(),
++                  rspIter + ipmiLstpMessageHeaderSize +
++                      ipmiLstpMessageResponseMin);
++    }
++
++    if (verbose)
++    {
++        std::string msgToLog =
++            "Send lstp respond message with"
++            " len=" +
++            std::to_string(payload.size() + ipmiLstpMessageResponseMin) +
++            " lstpCmd=0" + " netfn=" + std::to_string(netfn) +
++            " lun=" + std::to_string(lun) + " cmd=" + std::to_string(cmd) +
++            " cc=" + std::to_string(cc) +
++            " numberOfReqNotRsp=" + std::to_string(numberOfReqNotRsp);
++        log<level::INFO>(msgToLog.c_str());
++    }
++    boost::system::error_code ecWr;
++    size_t wlen = boost::asio::write(dev, boost::asio::buffer(rsp), ecWr);
++    if (ecWr || wlen != rsp.size())
++    {
++        std::string msgToLog =
++            "Failed to send lstp respond message:"
++            " size=" +
++            std::to_string(wlen) + " expect=" + std::to_string(rsp.size()) +
++            " error=" + ecWr.message() +
++            "lstpCmd=0 netfn=" + std::to_string(netfn) +
++            " lun=" + std::to_string(lun) + " cmd=" + std::to_string(cmd) +
++            " cc=" + std::to_string(cc);
++        log<level::ERR>(msgToLog.c_str());
++    }
++    rspTimer.cancel();
++}
++
++void LstpChannel::processMessage(const boost::system::error_code& ecRd,
++                                 size_t rlen)
++{
++    if (ecRd || rlen < 2)
++    {
++        channelAbort("Failed to read req msg", ecRd);
++        return;
++    }
++    asyncRead();
++
++    struct ipmi_lstp_msg_header* lstp_ptr =
++        reinterpret_cast<struct ipmi_lstp_msg_header*>(xferBuffer.data());
++
++    const auto* rawIter = xferBuffer.cbegin();
++    const auto* rawEnd = rawIter + ipmiLstpMessageHeaderSize + lstp_ptr->len;
++
++    // Command + NetFu/LUN + IPMI Cmd
++    uint8_t lstpCmd = rawIter[ipmiLstpMessageHeaderSize];
++    uint8_t netfn = rawIter[ipmiLstpMessageHeaderSize + 1] >> netFnShift;
++    uint8_t lun = rawIter[ipmiLstpMessageHeaderSize + 1] & lunMask;
++    uint8_t cmd = rawIter[ipmiLstpMessageHeaderSize + 2];
++
++    if (lstpCmd != 0) // Send IPMI Message
++    {
++        std::string msgToLog =
++            "Unsupport LSTP Command : " + std::to_string(lstpCmd);
++        log<level::ERR>(msgToLog.c_str());
++        return;
++    }
++
++    /* keep track of previous request */
++    prevReqCmd.netfn = netfn;
++    prevReqCmd.lun = lun;
++    prevReqCmd.cmd = cmd;
++    messageNumber = lstp_ptr->msg_num;
++
++    /* there is a request coming */
++    numberOfReqNotRsp++;
++
++    /* start response timer */
++    rspTimer.expires_after(std::chrono::microseconds(hostReqTimeout));
++    rspTimer.async_wait(rspTimerHandler);
++
++    if (verbose)
++    {
++        unsigned int lenRecv = lstp_ptr->len;
++        std::string msgToLog =
++            "Read lstp request message with"
++            " len=" +
++            std::to_string(lenRecv) + " lstpCmd= " + std::to_string(lstpCmd) +
++            " netfn=" + std::to_string(netfn) + " lun=" + std::to_string(lun) +
++            " cmd=" + std::to_string(cmd) +
++            " numberOfReqNotRsp=" + std::to_string(numberOfReqNotRsp);
++        log<level::INFO>(msgToLog.c_str());
++    }
++
++    // copy out payload
++    std::vector<uint8_t> data(
++        rawIter + ipmiLstpMessageHeaderSize + ipmiLstpMessageRequestMin,
++        rawEnd);
++
++    // non-session bridges still need to pass an empty options map
++    std::map<std::string, std::variant<int>> options;
++    static constexpr const char* ipmiQueueService =
++        "xyz.openbmc_project.Ipmi.Host";
++    static constexpr const char* ipmiQueuePath = "/xyz/openbmc_project/Ipmi";
++    static constexpr const char* ipmiQueueIntf =
++        "xyz.openbmc_project.Ipmi.Server";
++    static constexpr const char* ipmiQueueMethod = "execute";
++
++    /* now, we do not care dbus timeout, since we already have actions
++     * before dbus timeout occurs
++     */
++    static constexpr unsigned int dbusTimeout = 60000000;
++    bus->async_method_call_timed(
++        [this](const boost::system::error_code& ec,
++               const IpmiDbusRspType& response) {
++            afterMethodCall(ec, response);
++        },
++        ipmiQueueService, ipmiQueuePath, ipmiQueueIntf, ipmiQueueMethod,
++        dbusTimeout, netfn, lun, cmd, data, options);
++}
++
++int main(int argc, char* argv[])
++{
++    CLI::App app("LSTP IPMI bridge");
++    std::string device;
++    app.add_option("-d,--device", device,
++                   "use <DEVICE> file. Default is /dev/ipmi-lstp-mcu");
++    bool verbose = false;
++    app.add_option("-v,--verbose", verbose, "print more verbose output");
++    CLI11_PARSE(app, argc, argv);
++
++    auto io = std::make_shared<boost::asio::io_context>();
++
++    auto bus = std::make_shared<sdbusplus::asio::connection>(*io);
++    bus->request_name("xyz.openbmc_project.Ipmi.Channel.ipmi_lstp");
++
++    // Create the LSTP channel, listening on D-Bus and on the LSTP device
++    lstpchannel = make_unique<LstpChannel>(io, bus, device, verbose);
++    if (!lstpchannel->initOK())
++    {
++        return EXIT_FAILURE;
++    }
++    io->run();
++
++    return 0;
++}
+diff --git a/transport/lstpbridge/meson.build b/transport/lstpbridge/meson.build
+new file mode 100644
+index 0000000..1457771
+--- /dev/null
++++ b/transport/lstpbridge/meson.build
+@@ -0,0 +1,41 @@
++#add_project_arguments(
++#    ['-Wno-psabi', '-DBOOST_ASIO_DISABLE_THREADS', '-DBOOST_ASIO_NO_DEPRECATED'],
++#    language: 'cpp',
++#)
++
++sdbusplus = dependency('sdbusplus')
++cli11 = dependency('CLI11')
++phosphor_logging = dependency('phosphor-logging')
++
++boost = dependency('boost', version: '>=1.83.0', required: false)
++
++if not boost.found()
++    cmake = import('cmake')
++    opt = cmake.subproject_options()
++    opt.add_cmake_defines({'BOOST_INCLUDE_LIBRARIES': 'asio;callable_traits'})
++    boost_cmake = cmake.subproject('boost', required: true, options: opt)
++    boost_asio = boost_cmake.dependency('boost_asio').as_system()
++    boost_callable_traits = boost_cmake.dependency('boost_callable_traits').as_system()
++    boost = [boost_asio, boost_callable_traits]
++endif
++
++# Configure and install systemd unit files
++systemd = dependency('systemd')
++systemd_system_unit_dir = systemd.get_variable(
++    'systemd_system_unit_dir',
++    pkgconfig_define: ['prefix', get_option('prefix')],
++)
++
++fs = import('fs')
++fs.copyfile(
++    'lstpbridge.service',
++    install: true,
++    install_dir: systemd_system_unit_dir,
++)
++
++executable(
++    'lstpbridged',
++    'lstpbridged.cpp',
++    dependencies: [boost, sdbusplus, cli11, phosphor_logging],
++    install: true,
++)
+diff --git a/transport/lstpbridge/org.openbmc.HostIpmi.conf b/transport/lstpbridge/org.openbmc.HostIpmi.conf
+new file mode 100644
+index 0000000..e494948
+--- /dev/null
++++ b/transport/lstpbridge/org.openbmc.HostIpmi.conf
+@@ -0,0 +1,24 @@
++<?xml version="1.0"?> <!--*-nxml-*-->
++<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration
++1.0//EN"
++        "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
++
++<!--
++	This file is needed to run openbmc ssif bridge daemon.
++	Place this file in /etc/dbus-1/system.d/
++-->
++
++<busconfig>
++
++        <policy user="root">
++                <allow own="org.openbmc.HostIpmi"/>
++                <allow send_destination="org.openbmc.HostIpmi"/>
++                <allow receive_sender="org.openbmc.HostIpmi"/>
++        </policy>
++
++        <policy context="default">
++                <allow send_destination="org.openbmc.HostIpmi"/>
++                <allow receive_sender="org.openbmc.HostIpmi"/>
++        </policy>
++
++</busconfig>
+diff --git a/transport/meson.build b/transport/meson.build
+index 9e5a241..6e43e11 100644
+--- a/transport/meson.build
++++ b/transport/meson.build
+@@ -1,3 +1,5 @@
+ if get_option('transport-implementation') == 'serial'
+     subdir('serialbridge')
++elif get_option('transport-implementation') == 'lstp'
++    subdir('lstpbridge')
+ endif

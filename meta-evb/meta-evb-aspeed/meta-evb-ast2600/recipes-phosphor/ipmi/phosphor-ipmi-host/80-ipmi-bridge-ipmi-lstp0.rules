@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="misc", KERNEL=="ipmi-lstp-mcu", ENV{SYSTEMD_WANTS}="lstpbridge", TAG+="systemd"

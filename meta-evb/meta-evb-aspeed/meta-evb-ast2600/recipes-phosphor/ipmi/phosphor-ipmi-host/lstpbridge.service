@@ -1,0 +1,17 @@
+[Unit]
+Description=Phosphor IPMI USB LSTP DBus Bridge
+After=phosphor-ipmi-host.service dev-ipmi\x2dlstp\x2dmcu.device
+BindsTo=dev-ipmi\x2dlstp\x2dmcu.device
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=60
+TimeoutStopSec=60
+ExecStartPre=/bin/sh -c 'echo 1 > /sys/bus/usb/devices/1-1:1.2/lstp/channel/4/enable'
+ExecStart=/usr/bin/lstpbridged -d /dev/ipmi-lstp-mcu
+SyslogIdentifier=lstpbridged
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=
