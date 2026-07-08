@@ -12,3 +12,7 @@ RDEPENDS:${PN}-extras:append = " \
   biosconfig-manager \
   phosphor-state-manager \
 "
+
+RDEPENDS:${PN}-extras:evb-ast2600-obmf:append = " \
+  lstp \
+"

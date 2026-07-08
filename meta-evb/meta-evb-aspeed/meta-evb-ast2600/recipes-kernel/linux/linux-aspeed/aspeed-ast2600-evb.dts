@@ -314,6 +314,64 @@
 
 &ehci1 {
 	status = "okay";
+
+	lstp-mcu@1 {
+		compatible = "usb0955,cf11";
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		interface@2 {
+			/* reg = <bInterfaceNumber bConfigurationValue> */
+			reg = <2 1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			channel@1 {
+				compatible = "nvidia,lstp-spi";
+				reg = <1>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				spidev@0 {
+					compatible = "nvidia,lstp-spidev";
+					reg = <0>;
+					spi-max-frequency = <24000000>;
+				};
+			};
+
+			channel@2 {
+				compatible = "nvidia,lstp-i2c";
+				reg = <2>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				sensor@48 {
+					compatible = "ti,tmp102";
+					reg = <0x48>;
+				};
+			};
+			channel@3 {
+				compatible = "nvidia,lstp-gpio";
+				reg = <3>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				gpio-line-names = "pwr_req", "pgood_ok";
+			};
+			channel@4 {
+				compatible = "nvidia,lstp-ipmi";
+				reg = <4>;
+				label = "ipmi-lstp-mcu";
+			};
+			channel@5 {
+				compatible = "nvidia,lstp-uart";
+				reg = <5>;
+			};
+			channel@6 {
+				compatible = "nvidia,lstp-uart";
+				reg = <6>;
+			};
+		};
+	};
 };
 
 &uhci {
