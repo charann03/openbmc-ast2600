@@ -1,3 +1,5 @@
+#!/bin/sh
+
 # Setup MCTP USB link
 mctp link set mctpusb0 up
 mctp addr add 8 dev mctpusb0

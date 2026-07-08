@@ -1,3 +1,5 @@
+#!/bin/sh
+
 mctp link set mctpi2c6 up
 mctp addr add 8 dev mctpi2c6
 mctp neigh add 8 dev mctpi2c6 lladdr 0x10

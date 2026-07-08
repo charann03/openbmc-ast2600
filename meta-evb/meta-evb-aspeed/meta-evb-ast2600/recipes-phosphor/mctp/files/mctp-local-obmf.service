@@ -1,0 +1,12 @@
+[Unit]
+Description=MCTP configuration for USB bus
+After=mctpd.service
+Before=pldmd.service
+BindTo=mctpd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/run_mctp_usb_obmf.sh
+
+[Install]
+WantedBy=mctpd.service
