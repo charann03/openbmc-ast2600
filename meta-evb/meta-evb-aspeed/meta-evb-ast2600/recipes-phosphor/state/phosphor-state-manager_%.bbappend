@@ -20,6 +20,10 @@ SRC_URI:append:evb-ast2600 = " \
   file://state_config_evb-ast2600.ini \
   file://mctp-binding_evb-ast2600.sh \
 "
+SRC_URI:append:evb-ast2600-obmf = " \
+  file://state_config_evb-ast2600-obmf.ini \
+  file://mctp-binding_evb-ast2600-obmf.sh \
+"
 
 CHASSIS_DEFAULT_TARGETS:remove = " \
     obmc-chassis-poweron@{}.target.wants/phosphor-fan-presence-tach@{}.service \

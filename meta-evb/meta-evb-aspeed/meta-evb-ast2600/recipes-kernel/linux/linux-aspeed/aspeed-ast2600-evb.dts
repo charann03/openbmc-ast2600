@@ -355,7 +355,7 @@
 				reg = <3>;
 				gpio-controller;
 				#gpio-cells = <2>;
-				gpio-line-names = "pwr_req", "pgood_ok";
+				gpio-line-names = "obmf_pwr_req", "obmf_pgood_ok";
 			};
 			channel@4 {
 				compatible = "nvidia,lstp-ipmi";
