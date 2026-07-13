@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="tty", KERNEL=="ttyLSTP0", ENV{SYSTEMD_WANTS}="obmc-console@ttyLSTP0", TAG+="systemd"
