@@ -1,0 +1,469 @@
+From b979dd63d6c2670d52e162f83c40d747b932484e Mon Sep 17 00:00:00 2001
+From: Daniil Egranov <daniil.egranov@arm.com>
+Date: Fri, 10 Jul 2026 22:38:58 -0500
+Subject: [PATCH 2/2] requester: Cache signed measurement evidence
+
+- Cache the signed measurement evidence returned by libspdm.
+- Expose the cached evidence through ResponderData on D-Bus.
+- Extract verified measurement signatures from the message log.
+- Populate signing certificate data when signed evidence is present.
+- Keep parsed measurement record and signature properties available.
+
+The signature extraction uses the libspdm decoded message log delta
+because libspdm does not currently expose the verified response
+signature bytes through a direct requester API.
+
+Upstream-Status: Pending
+
+Signed-off-by: Daniil Egranov <daniil.egranov@arm.com>
+Change-Id: Iaf684cc679b0bbfe6d7a09bc8ba90f51e1bbe50a
+---
+ requester/dbus_responder.cpp |  53 ++++++++++++---
+ requester/dbus_responder.hpp |  13 ++--
+ requester/spdm_requester.cpp | 126 +++++++++++++++++++++++++++++++++--
+ requester/spdm_requester.hpp |  22 ++++--
+ 4 files changed, 191 insertions(+), 23 deletions(-)
+
+diff --git a/requester/dbus_responder.cpp b/requester/dbus_responder.cpp
+index 647657d..8a9bfe6 100644
+--- a/requester/dbus_responder.cpp
++++ b/requester/dbus_responder.cpp
+@@ -237,7 +237,7 @@ std::string versionString(uint16_t version)
+ }
+ 
+ /**
+- * @brief Return the certificate bank visible for this negotiated version.
++ * @brief Return bank 0 when the negotiated version has no bank selection.
+  */
+ uint8_t certificateBankForVersion(uint8_t spdmVersion)
+ {
+@@ -334,6 +334,10 @@ const sdbusplus::vtable_t DBusResponder::responseErrorVtable[] = {
+ 
+ const sdbusplus::vtable_t DBusResponder::responderDataVtable[] = {
+     sdbusplus::vtable::start(),
++    sdbusplus::vtable::property(
++        "SignedMeasurements", "ay",
++        DBusResponder::getResponderSignedMeasurements,
++        sdbusplus::vtable::property_::emits_change),
+     sdbusplus::vtable::property(
+         "Capabilities", "u", DBusResponder::getResponderCapabilities,
+         sdbusplus::vtable::property_::emits_change),
+@@ -596,6 +600,7 @@ void DBusResponder::setResponseError(const SPDMResponseErrorInfo& errorInfo)
+  */
+ void DBusResponder::emitResponderPropertiesChanged()
+ {
++    responderDataInterface.property_changed("SignedMeasurements");
+     responderDataInterface.property_changed("Capabilities");
+     responderDataInterface.property_changed("CertificatePemChain");
+     responderDataInterface.property_changed("MeasurementHashAlgorithm");
+@@ -623,7 +628,7 @@ void DBusResponder::emitResponderPropertiesChanged()
+ }
+ 
+ /**
+- * @brief Clear all responder snapshot properties for D-Bus.
++ * @brief Clear session, negotiation, certificate, and measurement data.
+  */
+ void DBusResponder::clearResponderData()
+ {
+@@ -632,7 +637,7 @@ void DBusResponder::clearResponderData()
+ }
+ 
+ /**
+- * @brief Store negotiated session data for D-Bus.
++ * @brief Export negotiated state and the selected session certificate.
+  */
+ void DBusResponder::updateResponderSessionData(uint8_t slotId)
+ {
+@@ -676,7 +681,7 @@ void DBusResponder::updateResponderSessionData(uint8_t slotId)
+ }
+ 
+ /**
+- * @brief Store the latest responder protocol data for D-Bus.
++ * @brief Export verified measurements and their signing-slot certificate.
+  */
+ void DBusResponder::updateResponderData(
+     uint8_t slotId, const SPDMMeasurementResult& measurementResult)
+@@ -687,6 +692,7 @@ void DBusResponder::updateResponderData(
+ 
+     updateResponderSessionData(sessionSlotId);
+ 
++    responderData.signedMeasurements = measurementResult.signedMeasurements;
+     for (const auto& block : measurementResult.blocks)
+     {
+         responderData.measurementBlocks.emplace_back(
+@@ -694,17 +700,46 @@ void DBusResponder::updateResponderData(
+     }
+     responderData.measurementCount = measurementResult.numberOfBlocks;
+     responderData.contentChanged = measurementResult.contentChanged;
+-    responderData.measurementsSignature.clear();
+-    responderData.measurementsSignatureSlot = 0;
+-    responderData.measurementSigningCertificateChain.clear();
+-    responderData.measurementSigningCertificatePemChain.clear();
+-    responderData.measurementSigningCertificateDigest.clear();
++    responderData.measurementsSignature = measurementResult.signature;
++    if (!measurementResult.signature.empty())
++    {
++        const auto negotiatedInfo = requester.getNegotiatedInfo();
++        const auto& signingCertChain = requester.getCertificateChain(
++            measurementResult.signatureSlot);
++
++        responderData.measurementsSignatureSlot = measurementResult.signatureSlot;
++        responderData.measurementSigningCertificateChain = signingCertChain;
++        responderData.measurementSigningCertificatePemChain =
++            certificateChainToPem(signingCertChain, negotiatedInfo.baseHashAlgo);
++        responderData.measurementSigningCertificateDigest =
++            requester.getCertificateDigest(measurementResult.signatureSlot);
++    }
++    else
++    {
++        responderData.measurementsSignatureSlot = 0;
++        responderData.measurementSigningCertificateChain.clear();
++        responderData.measurementSigningCertificatePemChain.clear();
++        responderData.measurementSigningCertificateDigest.clear();
++    }
+     responderData.nonce = measurementResult.responderNonce;
+     responderData.measurementRecord = measurementResult.measurementRecord;
+ 
+     emitResponderPropertiesChanged();
+ }
+ 
++/**
++ * @brief Return the ResponderData.SignedMeasurements property.
++ */
++int DBusResponder::getResponderSignedMeasurements(sd_bus*, const char*,
++                                                  const char*, const char*,
++                                                  sd_bus_message* reply,
++                                                  void* context,
++                                                  sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(reply, self->responderData.signedMeasurements);
++}
++
+ /**
+  * @brief Return the ResponderData.Capabilities property.
+  */
+diff --git a/requester/dbus_responder.hpp b/requester/dbus_responder.hpp
+index f62de6a..94bcdd2 100644
+--- a/requester/dbus_responder.hpp
++++ b/requester/dbus_responder.hpp
+@@ -33,6 +33,7 @@ using ResponderMeasurementBlock =
+ 
+ struct ResponderData
+ {
++    std::vector<uint8_t> signedMeasurements;
+     uint32_t capabilities = 0;
+     std::string certificatePemChain;
+     std::vector<uint8_t> certificateChain;
+@@ -61,7 +62,7 @@ struct ResponderData
+ };
+ 
+ /**
+- * @brief D-Bus object representing one SPDM responder.
++ * @brief Export requester controls and cached evidence for one responder.
+  */
+ class DBusResponder : public DBusResponderInterfaces
+ {
+@@ -123,6 +124,10 @@ class DBusResponder : public DBusResponderInterfaces
+     static int getResponderCapabilities(sd_bus*, const char*, const char*,
+                                         const char*, sd_bus_message*, void*,
+                                         sd_bus_error*);
++    static int getResponderSignedMeasurements(sd_bus*, const char*,
++                                              const char*, const char*,
++                                              sd_bus_message*, void*,
++                                              sd_bus_error*);
+     static int getResponderCertificatePemChain(sd_bus*, const char*,
+                                                const char*, const char*,
+                                                sd_bus_message*, void*,
+@@ -251,17 +256,17 @@ class DBusResponder : public DBusResponderInterfaces
+     void emitResponderPropertiesChanged();
+ 
+     /**
+-     * @brief Clear all responder snapshot properties for D-Bus.
++     * @brief Clear session, negotiation, certificate, and measurement data.
+      */
+     void clearResponderData();
+ 
+     /**
+-     * @brief Store negotiated session data for D-Bus.
++     * @brief Export negotiated state and the selected session certificate.
+      */
+     void updateResponderSessionData(uint8_t slotId);
+ 
+     /**
+-     * @brief Store the latest responder protocol data for D-Bus.
++     * @brief Export the latest verified measurements and signing certificate.
+      */
+     void updateResponderData(uint8_t slotId,
+                              const SPDMMeasurementResult& measurementResult);
+diff --git a/requester/spdm_requester.cpp b/requester/spdm_requester.cpp
+index 5c2f71a..d29f3c4 100644
+--- a/requester/spdm_requester.cpp
++++ b/requester/spdm_requester.cpp
+@@ -64,9 +64,16 @@ constexpr uint32_t spdmSenderBufferSize =
+ constexpr uint32_t spdmReceiverBufferSize =
+     spdmMaxMessageSize + LIBSPDM_MCTP_TRANSPORT_HEADER_SIZE +
+     LIBSPDM_MCTP_TRANSPORT_TAIL_SIZE;
+-/* Keep certificate responses small for the FVP UART-backed MCTP path. */
++/* Retain enough transcript history to extract and export signed evidence. */
++constexpr size_t spdmMsgLogBufferSize = 256 * 1024;
++/* Reduce FVP serial-MCTP frame pressure with small certificate portions. */
+ constexpr uint32_t spdmCertificateBlockLength = 32;
+ 
++/*
++ * Add algorithms to these arrays and increase the build-time maximum to offer
++ * more choices. libspdm negotiates from the combined masks; array order is not
++ * a protocol preference order.
++ */
+ struct RequesterAlgorithmSet
+ {
+     std::array<uint32_t, SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE>
+@@ -146,6 +153,75 @@ uint16_t readLe16(std::span<const uint8_t> data, size_t offset)
+     return static_cast<uint16_t>(data[offset] | (data[offset + 1] << 8));
+ }
+ 
++/**
++ * @brief Read one little-endian 24-bit field from an SPDM payload.
++ */
++uint32_t readLe24(std::span<const uint8_t> data, size_t offset)
++{
++    if (offset + 3 > data.size())
++    {
++        throw std::runtime_error("Truncated SPDM payload");
++    }
++
++    return static_cast<uint32_t>(data[offset]) |
++           (static_cast<uint32_t>(data[offset + 1]) << 8) |
++           (static_cast<uint32_t>(data[offset + 2]) << 16);
++}
++
++/**
++ * @brief Parse the signature from response bytes appended by one libspdm call.
++ *
++ * libspdm verifies the signature but has no public API that returns its bytes,
++ * so a changed response-log layout causes this helper to fail explicitly.
++ */
++std::vector<uint8_t> extractMeasurementSignature(
++    std::span<const uint8_t> msgLogDelta, uint32_t baseAsymAlgo)
++{
++    const size_t signatureSize = libspdm_get_asym_signature_size(baseAsymAlgo);
++    if (signatureSize == 0)
++    {
++        throw std::runtime_error("Unsupported SPDM base asymmetric algorithm");
++    }
++
++    constexpr size_t responseHeaderSize = sizeof(spdm_measurements_response_t);
++    for (size_t offset = 0; offset + responseHeaderSize <= msgLogDelta.size();
++         ++offset)
++    {
++        if (msgLogDelta[offset + 1] != SPDM_MEASUREMENTS)
++        {
++            continue;
++        }
++
++        const uint8_t version = msgLogDelta[offset];
++        const size_t measurementRecordLength = readLe24(msgLogDelta, offset + 5);
++        size_t signatureOffset = offset + responseHeaderSize +
++                                 measurementRecordLength + SPDM_NONCE_SIZE;
++        const size_t opaqueLengthOffset = signatureOffset;
++        if (opaqueLengthOffset + sizeof(uint16_t) > msgLogDelta.size())
++        {
++            continue;
++        }
++
++        const size_t opaqueLength = readLe16(msgLogDelta, opaqueLengthOffset);
++        signatureOffset += sizeof(uint16_t) + opaqueLength;
++        if (version >= SPDM_MESSAGE_VERSION_13)
++        {
++            signatureOffset += SPDM_REQ_CONTEXT_SIZE;
++        }
++
++        if (signatureOffset + signatureSize > msgLogDelta.size())
++        {
++            continue;
++        }
++
++        return std::vector<uint8_t>(msgLogDelta.begin() + signatureOffset,
++                                    msgLogDelta.begin() + signatureOffset +
++                                        signatureSize);
++    }
++
++    throw std::runtime_error("SPDM MEASUREMENTS signature was not found");
++}
++
+ } // namespace
+ 
+ /**
+@@ -170,7 +246,8 @@ const SPDMResponseErrorInfo& SPDMResponseError::info() const
+ SPDMRequester::SPDMRequester(const MctpResponderInfo& responder) :
+     transport(responder.networkId, responder.eid),
+     spdmContext(libspdm_get_context_size()),
+-    senderBuffer(spdmSenderBufferSize), receiverBuffer(spdmReceiverBufferSize)
++    senderBuffer(spdmSenderBufferSize), receiverBuffer(spdmReceiverBufferSize),
++    msgLogBuffer(spdmMsgLogBufferSize)
+ {
+     initializeContext();
+ }
+@@ -346,6 +423,12 @@ void SPDMRequester::initializeContext()
+ {
+     checkStatus(libspdm_init_context(context()), "libspdm_init_context");
+ 
++#if LIBSPDM_ENABLE_MSG_LOG
++    libspdm_init_msg_log(context(), msgLogBuffer.data(),
++                         msgLogBuffer.size());
++    libspdm_set_msg_log_mode(context(), LIBSPDM_MSG_LOG_MODE_ENABLE);
++#endif
++
+     libspdm_register_device_io_func(context(), sendMessage, receiveMessage);
+ 
+     libspdm_register_transport_layer_func(
+@@ -489,7 +572,7 @@ uint32_t SPDMRequester::createSession(uint8_t slotId)
+ }
+ 
+ /**
+- * @brief Fetch and cache responder certificate digests for all slots.
++ * @brief Cache GET_DIGESTS results for every populated responder slot.
+  */
+ void SPDMRequester::getResponderDigests()
+ {
+@@ -529,12 +612,12 @@ void SPDMRequester::getResponderDigests()
+         ++digestIndex;
+     }
+ 
+-    /* GET_DIGESTS describes every slot for the negotiated connection. */
++    /* SlotMask and its packed digest list remain valid for this connection. */
+     certificateDigestsFetched = true;
+ }
+ 
+ /**
+- * @brief Fetch and cache the responder certificate chain for a slot.
++ * @brief Reassemble and cache the GET_CERTIFICATE response for one slot.
+  */
+ void SPDMRequester::getResponderCertificate(uint8_t slotId)
+ {
+@@ -642,7 +725,7 @@ std::vector<SPDMMeasurementBlock> SPDMRequester::parseMeasurementRecord(
+ }
+ 
+ /**
+- * @brief Request signed measurements through the current secure session.
++ * @brief Request and cache verified measurements through the active session.
+  */
+ SPDMMeasurementResult SPDMRequester::getSignedMeasurements(
+     std::span<const size_t> indices, std::span<const uint8_t> nonce,
+@@ -694,6 +777,11 @@ SPDMMeasurementResult SPDMRequester::getSignedMeasurements(
+         getResponderCertificate(slotId);
+     }
+ 
++#if LIBSPDM_ENABLE_MSG_LOG
++    const auto msgLogSizeBefore = libspdm_get_msg_log_size(context());
++#endif
++    const auto negotiatedInfo = getNegotiatedInfo();
++
+     checkStatus(libspdm_get_measurement_ex(
+                     context(), &sessionId,
+                     SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE,
+@@ -704,6 +792,32 @@ SPDMMeasurementResult SPDMRequester::getSignedMeasurements(
+                     opaqueData.data(), &opaqueDataSize),
+                 "libspdm_get_measurement_ex");
+ 
++#if LIBSPDM_ENABLE_MSG_LOG
++    const auto msgLogSizeAfter = libspdm_get_msg_log_size(context());
++    if (((libspdm_get_msg_log_status(context()) &
++          LIBSPDM_MSG_LOG_STATUS_BUFFER_FULL) != 0) ||
++        msgLogSizeAfter < msgLogSizeBefore)
++    {
++        throw std::runtime_error("SPDM message log buffer is full");
++    }
++
++    /*
++     * Temporary workaround: libspdm_get_measurement_ex() verifies the
++     * measurement signature but does not expose it through its public API.
++     * Use only the decoded MEASUREMENTS bytes appended for this call. If
++     * libspdm changes the logged response layout, parsing fails explicitly.
++     */
++    std::span<const uint8_t> msgLogDelta(
++        msgLogBuffer.data() + msgLogSizeBefore,
++        msgLogSizeAfter - msgLogSizeBefore);
++    result.signedMeasurements.assign(msgLogDelta.begin(), msgLogDelta.end());
++    result.signature =
++        extractMeasurementSignature(msgLogDelta, negotiatedInfo.baseAsymAlgo);
++#else
++    throw std::runtime_error(
++        "libspdm message logging is required to expose measurements signature");
++#endif
++
+     result.measurementRecord.resize(measurementRecordLength);
+     result.responderNonce.assign(responderNonce.begin(), responderNonce.end());
+     result.opaqueData.assign(opaqueData.begin(),
+diff --git a/requester/spdm_requester.hpp b/requester/spdm_requester.hpp
+index 471d112..2acc7d5 100644
+--- a/requester/spdm_requester.hpp
++++ b/requester/spdm_requester.hpp
+@@ -30,10 +30,16 @@ struct SPDMMeasurementBlock
+ 
+ struct SPDMMeasurementResult
+ {
++    // Decoded request/response transcript retained as verifiable evidence.
++    std::vector<uint8_t> signedMeasurements;
++    // Serialized measurement record carried inside the response.
+     std::vector<uint8_t> measurementRecord;
+     std::vector<uint8_t> responderNonce;
+     std::vector<uint8_t> opaqueData;
++    // Parsed views of the blocks contained in measurementRecord.
+     std::vector<SPDMMeasurementBlock> blocks;
++    // Signature extracted from signedMeasurements after libspdm verifies it.
++    std::vector<uint8_t> signature;
+     uint8_t signatureSlot = 0;
+     uint8_t contentChanged = 0;
+     uint8_t numberOfBlocks = 0;
+@@ -81,7 +87,10 @@ class SPDMTransportError : public std::runtime_error
+ };
+ 
+ /**
+- * @brief libspdm requester state for one MCTP SPDM responder.
++ * @brief Connection, session, and evidence cache for one MCTP responder.
++ *
++ * The object owns one libspdm context and caches certificate data by slot for
++ * the lifetime of the negotiated connection.
+  */
+ class SPDMRequester
+ {
+@@ -105,7 +114,11 @@ class SPDMRequester
+     void closeSession();
+ 
+     /**
+-     * @brief Request signed measurements through the current secure session.
++     * @brief Request verified measurements through the active session and cache
++     * the result.
++     *
++     * The signing certificate slot can differ from the slot used to establish
++     * the session; its certificate is fetched and cached when necessary.
+      */
+     SPDMMeasurementResult getSignedMeasurements(std::span<const size_t> indices,
+                                                 std::span<const uint8_t> nonce,
+@@ -173,12 +186,12 @@ class SPDMRequester
+     void setRequesterData();
+ 
+     /**
+-     * @brief Fetch and cache responder certificate digests for all slots.
++     * @brief Cache GET_DIGESTS results for every populated responder slot.
+      */
+     void getResponderDigests();
+ 
+     /**
+-     * @brief Fetch and cache the responder certificate chain for a slot.
++     * @brief Reassemble and cache the GET_CERTIFICATE response for one slot.
+      */
+     void getResponderCertificate(uint8_t slotId);
+ 
+@@ -242,6 +255,7 @@ class SPDMRequester
+     uint8_t certificateSlotMask = 0;
+     std::array<std::vector<uint8_t>, 8> certificateChains;
+     std::array<std::vector<uint8_t>, 8> certificateDigests;
++    std::vector<uint8_t> msgLogBuffer;
+     SPDMResponseErrorInfo responseError;
+     std::string lastTransportError;
+     uint32_t sessionId = 0;
+-- 
+2.54.0
+

@@ -1,0 +1,581 @@
+From 32639fd1027ad260c0735acf416796a2b4a5e03e Mon Sep 17 00:00:00 2001
+From: John Chung <john.chung@arm.com>
+Date: Wed, 12 Aug 2026 16:24:16 -0500
+Subject: [PATCH] spdmd: export runtime MCTP endpoint discovery over D-Bus
+ signals
+
+spdmd only discovered MCTP endpoints during its initial mapper sweep.
+Endpoints added by mctpd after startup were never exported, removed
+endpoints left stale responder objects behind, and the spdmd-specific
+interfaces were not visible through ObjectMapper.
+
+Add InterfacesAdded and InterfacesRemoved monitoring to
+MCTPTransportDiscovery and arm both matchers before the initial sweep so
+events are not lost during startup enumeration.
+
+Teach SPDMDiscovery to notify on responder add/remove events and update
+spdmd to manage DBusResponder instances from those callbacks. New
+responders are exported as they appear, removed responders are destroyed
+when their source endpoint disappears, and the exported interfaces emit
+InterfacesAdded/InterfacesRemoved after the service claims its bus name
+so ObjectMapper can discover xyz.openbmc_project.spdmd.* interfaces.
+
+Upstream-Status: Pending
+
+Change-Id: Ie50521a8382b562e13d4908528b01c4e611bf5d1
+Signed-off-by: John Chung <john.chung@arm.com>
+---
+ requester/dbus_responder.cpp           |  27 ++++
+ requester/dbus_responder.hpp           |  11 ++
+ requester/mctp_transport_discovery.cpp | 183 ++++++++++++++++++++++---
+ requester/mctp_transport_discovery.hpp |  68 ++++++++-
+ requester/spdm_discovery.cpp           |  13 +-
+ requester/spdm_discovery.hpp           |  27 ++++
+ requester/spdmd.cpp                    |  48 +++++--
+ 7 files changed, 341 insertions(+), 36 deletions(-)
+
+diff --git a/requester/dbus_responder.cpp b/requester/dbus_responder.cpp
+index 0862bef..c40fa21 100644
+--- a/requester/dbus_responder.cpp
++++ b/requester/dbus_responder.cpp
+@@ -459,6 +459,33 @@ DBusResponder::DBusResponder(sdbusplus::async::context& ctx,
+                            this)
+ {}
+ 
++DBusResponder::~DBusResponder()
++{
++    emitRemoved();
++}
++
++void DBusResponder::emitAdded()
++{
++    attestation::ComponentIntegrity<DBusResponder,
++                                    DBusResponderInterfaces>::emit_added();
++    attestation::IdentityAuthentication<DBusResponder,
++                                        DBusResponderInterfaces>::emit_added();
++    controlInterface.emit_added();
++    responseErrorInterface.emit_added();
++    responderDataInterface.emit_added();
++}
++
++void DBusResponder::emitRemoved()
++{
++    responderDataInterface.emit_removed();
++    responseErrorInterface.emit_removed();
++    controlInterface.emit_removed();
++    attestation::IdentityAuthentication<
++        DBusResponder, DBusResponderInterfaces>::emit_removed();
++    attestation::ComponentIntegrity<DBusResponder,
++                                    DBusResponderInterfaces>::emit_removed();
++}
++
+ /**
+  * @brief Convert the nonce method argument from hex to bytes.
+  */
+diff --git a/requester/dbus_responder.hpp b/requester/dbus_responder.hpp
+index d1f3768..8079b80 100644
+--- a/requester/dbus_responder.hpp
++++ b/requester/dbus_responder.hpp
+@@ -69,6 +69,17 @@ class DBusResponder : public DBusResponderInterfaces
+   public:
+     DBusResponder(sdbusplus::async::context& ctx,
+                   const ResponderInfo& responder);
++    ~DBusResponder();
++
++    /**
++     * @brief Announce all exported interfaces to ObjectMapper.
++     */
++    void emitAdded();
++
++    /**
++     * @brief Withdraw all exported interfaces from ObjectMapper.
++     */
++    void emitRemoved();
+ 
+   private:
+     static constexpr auto controlInterfaceName =
+diff --git a/requester/mctp_transport_discovery.cpp b/requester/mctp_transport_discovery.cpp
+index 5a87a15..b520b57 100644
+--- a/requester/mctp_transport_discovery.cpp
++++ b/requester/mctp_transport_discovery.cpp
+@@ -6,10 +6,14 @@
+ #include "utils/mapper.hpp"
+ 
+ #include <phosphor-logging/lg2.hpp>
++#include <sdbusplus/unpack_properties.hpp>
++#include <sdbusplus/utility/merge_variants.hpp>
+ #include <xyz/openbmc_project/Common/UUID/client.hpp>
+ #include <xyz/openbmc_project/MCTP/Endpoint/client.hpp>
+ 
++#include <algorithm>
+ #include <ranges>
++#include <utility>
+ 
+ namespace spdm
+ {
+@@ -17,9 +21,39 @@ PHOSPHOR_LOG2_USING;
+ using MctpEndpoint = sdbusplus::client::xyz::openbmc_project::mctp::Endpoint<>;
+ using CommonUUID = sdbusplus::client::xyz::openbmc_project::common::UUID<>;
+ 
++MCTPTransportDiscovery::MCTPTransportDiscovery(sdbusplus::async::context& ctx) :
++    ctx(ctx), startup_barrier(num_startup_tasks)
++{}
++
++auto MCTPTransportDiscovery::addResponder(
++    SPDMDiscovery& discovery, const sdbusplus::message::object_path& path,
++    uint32_t networkId, uint8_t eid, std::string&& uuid,
++    const std::vector<uint8_t>& supportedTypes) -> bool
++{
++    if (!std::ranges::contains(supportedTypes, spdm_message_type))
++    {
++        debug("Endpoint {PATH} does not advertise SPDM", "PATH", path);
++        return false;
++    }
++
++    discovery.add(
++        ResponderInfo{path, MctpResponderInfo{networkId, eid, std::move(uuid)},
++                      TransportType::MCTP});
++    return true;
++}
++
+ auto MCTPTransportDiscovery::discovery(SPDMDiscovery& discovery)
+     -> sdbusplus::async::task<>
+ {
++    // Arm the runtime monitors before the mapper snapshot so an endpoint that
++    // appears during enumeration is not lost.
++    for (const auto& monitor : monitors)
++    {
++        ctx.spawn((this->*monitor)(discovery));
++    }
++
++    co_await startup_barrier.wait();
++
+     auto instances =
+         co_await mapper::instances::by_interface<MctpEndpoint>(ctx);
+ 
+@@ -30,30 +64,147 @@ auto MCTPTransportDiscovery::discovery(SPDMDiscovery& discovery)
+                                  .path(path.str)
+                                  .properties();
+ 
+-        if (!std::ranges::contains(endpointProps.supported_message_types,
+-                                   spdm_message_type))
++        // UUID is best-effort: mctpd exposes the interface only for endpoints
++        // that have one, so identify on EID and record the UUID when present.
++        std::string uuid;
++        try
++        {
++            auto uuidProps = co_await CommonUUID(ctx)
++                                 .service(service)
++                                 .path(path.str)
++                                 .properties();
++            uuid = uuidProps.uuid;
++        }
++        catch (const sdbusplus::exception::exception& e)
++        {
++            debug("UUID unavailable for {PATH}; proceeding EID-only: {ERR}",
++                  "PATH", path, "ERR", e);
++        }
++
++        if (!addResponder(discovery, path, endpointProps.network_id,
++                          endpointProps.eid, std::move(uuid),
++                          endpointProps.supported_message_types))
++        {
++            continue;
++        }
++
++        debug("Found SPDM MCTP device at {PATH}, EID={EID}, UUID={UUID}",
++              "PATH", path, "EID", endpointProps.eid, "UUID", uuid);
++    }
++
++    debug("MCTP transport discovery completed");
++}
++
++auto MCTPTransportDiscovery::monitorAdded(SPDMDiscovery& discovery)
++    -> sdbusplus::async::task<>
++{
++    auto matcher = sdbusplus::async::match(
++        ctx,
++        sdbusplus::bus::match::rules::interfacesAdded(mctp_namespace_path));
++
++    co_await startup_barrier.wait();
++
++    while (true)
++    {
++        auto msg = co_await matcher.next();
++
++        using InterfaceMap = std::unordered_map<
++            std::string, std::unordered_map<
++                             std::string, sdbusplus::utility::merge_variants_t<
++                                              MctpEndpoint::PropertiesVariant,
++                                              CommonUUID::PropertiesVariant>>>;
++        using InterfaceProperties = InterfaceMap::mapped_type;
++        using PropertyList = std::vector<
++            std::pair<std::string, InterfaceProperties::mapped_type>>;
++
++        auto [path, interfaces] =
++            msg.unpack<sdbusplus::message::object_path, InterfaceMap>();
++
++        // Read EID / SupportedMessageTypes / UUID from the signal payload to
++        // avoid an extra Get/GetAll round-trip.
++        auto endpointIfaceIt = interfaces.find(MctpEndpoint::interface);
++        if (endpointIfaceIt == interfaces.end())
++        {
++            continue;
++        }
++        // Decode EID / SupportedMessageTypes straight from the
++        // InterfacesAdded payload we already hold (no GetAll round-trip) via
++        // the generated client binding's unpack.
++        MctpEndpoint::properties_t endpointProps;
++        std::string uuid;
++        try
++        {
++            PropertyList endpointProperties(endpointIfaceIt->second.begin(),
++                                            endpointIfaceIt->second.end());
++            sdbusplus::unpackProperties(
++                endpointProperties, MctpEndpoint::property_names::network_id,
++                endpointProps.network_id, MctpEndpoint::property_names::eid,
++                endpointProps.eid,
++                MctpEndpoint::property_names::supported_message_types,
++                endpointProps.supported_message_types);
++
++            // UUID is best-effort (see discovery()); record when present.
++            if (auto uuidIfaceIt = interfaces.find(CommonUUID::interface);
++                uuidIfaceIt != interfaces.end())
++            {
++                PropertyList uuidProperties(uuidIfaceIt->second.begin(),
++                                            uuidIfaceIt->second.end());
++                sdbusplus::unpackProperties(
++                    uuidProperties, CommonUUID::property_names::uuid, uuid);
++            }
++        }
++        catch (const sdbusplus::exception::UnpackPropertyError& e)
++        {
++            debug(
++                "InterfacesAdded for {PATH} has malformed properties; skipping: {ERR}",
++                "PATH", path, "ERR", e);
++            continue;
++        }
++
++        if (!addResponder(discovery, path, endpointProps.network_id,
++                          endpointProps.eid, std::move(uuid),
++                          endpointProps.supported_message_types))
+         {
+-            debug("Endpoint {PATH} does not support SPDM", "PATH", path);
+             continue;
+         }
+ 
+-        auto uuidProps = co_await CommonUUID(ctx)
+-                             .service(service)
+-                             .path(path.str)
+-                             .properties();
++        info(
++            "Runtime-discovered SPDM MCTP device at {PATH}, EID={EID}, UUID={UUID}",
++            "PATH", path, "EID", endpointProps.eid, "UUID", uuid);
++    }
++}
++
++auto MCTPTransportDiscovery::monitorRemoved(SPDMDiscovery& discovery)
++    -> sdbusplus::async::task<>
++{
++    auto matcher = sdbusplus::async::match(
++        ctx,
++        sdbusplus::bus::match::rules::interfacesRemoved(mctp_namespace_path));
+ 
+-        debug("Found SPDM MCTP device at {PATH}, NetworkId={NET}, EID={EID}",
+-              "PATH", path, "NET", endpointProps.network_id, "EID",
+-              endpointProps.eid);
++    co_await startup_barrier.wait();
++
++    while (true)
++    {
++        auto msg = co_await matcher.next();
+ 
+-        discovery.add(ResponderInfo{
+-            path,
+-            MctpResponderInfo{endpointProps.network_id, endpointProps.eid,
+-                              uuidProps.uuid},
+-            TransportType::MCTP});
++        auto [path, interfaces] = msg.unpack<sdbusplus::message::object_path,
++                                             std::vector<std::string>>();
++
++        processInterfaceRemoved(discovery, path, interfaces);
+     }
++}
+ 
+-    debug("MCTP transport discovery completed");
++void MCTPTransportDiscovery::processInterfaceRemoved(
++    SPDMDiscovery& discovery, const sdbusplus::message::object_path& path,
++    const std::vector<std::string>& interfaces)
++{
++    if (!std::ranges::contains(interfaces, MctpEndpoint::interface))
++    {
++        return;
++    }
++
++    info("MCTP SPDM Responder removed from path: {PATH}", "PATH", path.str);
++    discovery.remove(path.str);
+ }
+ 
+ } // namespace spdm
+diff --git a/requester/mctp_transport_discovery.hpp b/requester/mctp_transport_discovery.hpp
+index 58cbf3b..839b575 100644
+--- a/requester/mctp_transport_discovery.hpp
++++ b/requester/mctp_transport_discovery.hpp
+@@ -6,20 +6,37 @@
+ #include "spdm_discovery.hpp"
+ 
+ #include <sdbusplus/async.hpp>
++#include <sdbusplus/async/barrier.hpp>
++#include <sdbusplus/async/match.hpp>
++
++#include <array>
++#include <cstddef>
++#include <string>
++#include <vector>
+ 
+ namespace spdm
+ {
+ 
++class MCTPTransportDiscoveryTest;
++
+ /**
+- * @brief MCTP-specific transport implementation
+- * @details Handles discovery of SPDM devices over MCTP transport using D-Bus
++ * @brief MCTP transport discovery for SPDM devices.
++ *
++ * Runs an initial mapper sweep and subscribes to InterfacesAdded/Removed so
++ * endpoints registered by mctpd after spdmd starts are also attested.
+  */
+ class MCTPTransportDiscovery
+ {
+   public:
+-    explicit MCTPTransportDiscovery(sdbusplus::async::context& ctx) :
+-        ctx(ctx) {};
++    explicit MCTPTransportDiscovery(sdbusplus::async::context& ctx);
+ 
++    /**
++     * @brief Arm the runtime monitors, then run the initial mapper sweep.
++     *
++     * The monitors are spawned before the mapper snapshot is read so an
++     * endpoint that appears during enumeration is caught exactly once
++     * (deduped against SPDMDiscovery::add()'s same-path skip).
++     */
+     auto discovery(SPDMDiscovery&) -> sdbusplus::async::task<>;
+ 
+     static auto type() -> TransportType
+@@ -28,9 +45,52 @@ class MCTPTransportDiscovery
+     }
+ 
+   private:
++    friend class MCTPTransportDiscoveryTest;
++
+     sdbusplus::async::context& ctx;
+ 
++    /// Register SPDM-capable endpoints as mctpd adds them at runtime.
++    auto monitorAdded(SPDMDiscovery&) -> sdbusplus::async::task<>;
++
++    /// Drop the matching ResponderInfo as mctpd removes endpoints.
++    auto monitorRemoved(SPDMDiscovery&) -> sdbusplus::async::task<>;
++
++    /**
++     * @brief Register an endpoint only if it advertises SPDM support.
++     * @return true if added; false if skipped (logs the skip).
++     */
++    auto addResponder(SPDMDiscovery& discovery,
++                      const sdbusplus::message::object_path& path,
++                      uint32_t networkId, uint8_t eid, std::string&& uuid,
++                      const std::vector<uint8_t>& supportedTypes) -> bool;
++
++    /// Remove the endpoint from discovery when MctpEndpoint interface is in the
++    /// removed list.
++    void processInterfaceRemoved(SPDMDiscovery& discovery,
++                                 const sdbusplus::message::object_path& path,
++                                 const std::vector<std::string>& interfaces);
++
++    /// Joins discovery() with the monitors so the matchers are armed before
++    /// the initial mapper read.
++    sdbusplus::async::barrier startup_barrier;
++
++    using MonitorFunc =
++        sdbusplus::async::task<> (MCTPTransportDiscovery::*)(SPDMDiscovery&);
++
++    static constexpr std::array monitors{
++        &MCTPTransportDiscovery::monitorAdded,
++        &MCTPTransportDiscovery::monitorRemoved,
++    };
++
++    // discovery() plus each monitor rendezvous at the barrier.
++    static constexpr std::size_t num_startup_tasks = 1 + monitors.size();
++
+     static constexpr uint8_t spdm_message_type = 0x5;
++
++    // mctpd publishes endpoints under its own tree (Code Construct,
++    // au.com.codeconstruct), so scope the match there rather than under
++    // /xyz/openbmc_project.
++    static constexpr auto mctp_namespace_path = "/au/com/codeconstruct/mctp1";
+ };
+ 
+ } // namespace spdm
+diff --git a/requester/spdm_discovery.cpp b/requester/spdm_discovery.cpp
+index 7e12f6f..459a2db 100644
+--- a/requester/spdm_discovery.cpp
++++ b/requester/spdm_discovery.cpp
+@@ -35,8 +35,17 @@ auto SPDMDiscovery::run() -> sdbusplus::async::task<>
+ 
+ void SPDMDiscovery::remove(const sdbusplus::message::object_path& path)
+ {
+-    std::erase_if(responderInfos,
+-                  [&path](const auto& r) { return r.path == path; });
++    auto it = std::ranges::find(responderInfos, path, &ResponderInfo::path);
++    if (it == responderInfos.end())
++    {
++        return;
++    }
++
++    responderInfos.erase(it);
++    if (responderRemovedHandler)
++    {
++        responderRemovedHandler(path);
++    }
+ }
+ 
+ } // namespace spdm
+diff --git a/requester/spdm_discovery.hpp b/requester/spdm_discovery.hpp
+index eead1ed..b50352f 100644
+--- a/requester/spdm_discovery.hpp
++++ b/requester/spdm_discovery.hpp
+@@ -7,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <functional>
+ #include <string>
+ #include <variant>
+ #include <vector>
+@@ -78,6 +79,10 @@ concept DiscoveryType = requires(T t, SPDMDiscovery& discovery) {
+ class SPDMDiscovery
+ {
+   public:
++    using ResponderAddedHandler = std::function<void(const ResponderInfo&)>;
++    using ResponderRemovedHandler =
++        std::function<void(const sdbusplus::message::object_path&)>;
++
+     /**
+      * Construct a new SPDM Discovery object
+      */
+@@ -117,6 +122,10 @@ class SPDMDiscovery
+             return;
+         }
+         responderInfos.emplace_back(std::move(r));
++        if (responderAddedHandler)
++        {
++            responderAddedHandler(responderInfos.back());
++        }
+     }
+ 
+     /**
+@@ -133,11 +142,29 @@ class SPDMDiscovery
+         return responderInfos;
+     }
+ 
++    /**
++     * Register a callback for newly discovered unique responders.
++     */
++    void onResponderAdded(ResponderAddedHandler handler)
++    {
++        responderAddedHandler = std::move(handler);
++    }
++
++    /**
++     * Register a callback for removed responders.
++     */
++    void onResponderRemoved(ResponderRemovedHandler handler)
++    {
++        responderRemovedHandler = std::move(handler);
++    }
++
+   private:
+     sdbusplus::async::async_scope initialDiscovery;
+ 
+     /** @brief Discovered devices */
+     std::vector<ResponderInfo> responderInfos;
++    ResponderAddedHandler responderAddedHandler;
++    ResponderRemovedHandler responderRemovedHandler;
+ };
+ 
+ } // namespace spdm
+diff --git a/requester/spdmd.cpp b/requester/spdmd.cpp
+index 26d8c3d..4e2a5a1 100644
+--- a/requester/spdmd.cpp
++++ b/requester/spdmd.cpp
+@@ -12,7 +12,8 @@
+ 
+ #include <cstdint>
+ #include <memory>
+-#include <vector>
++#include <string>
++#include <unordered_map>
+ 
+ int main()
+ {
+@@ -25,7 +26,33 @@ int main()
+     sdbusplus::server::manager_t objManager(ctx, objManagerPath);
+ 
+     SPDMDiscovery discovery{};
+-    std::vector<std::unique_ptr<DBusResponder>> responders;
++    std::unordered_map<std::string, std::unique_ptr<DBusResponder>> responders;
++    bool busNameClaimed = false;
++
++    discovery.onResponderAdded([&](const ResponderInfo& responder) {
++        if (responder.transport != TransportType::MCTP)
++        {
++            return;
++        }
++
++        auto [it, inserted] =
++            responders.emplace(responder.path.str,
++                               std::make_unique<DBusResponder>(ctx, responder));
++        if (!inserted)
++        {
++            return;
++        }
++
++        if (busNameClaimed)
++        {
++            it->second->emitAdded();
++        }
++    });
++
++    discovery.onResponderRemoved(
++        [&](const sdbusplus::message::object_path& path) {
++            responders.erase(path.str);
++        });
+ 
+     // Start MCTP discovery
+     MCTPTransportDiscovery mctp{ctx};
+@@ -36,20 +63,13 @@ int main()
+         // Perform discovery
+         co_await discovery.run();
+ 
+-        // Give each discovered MCTP endpoint its own requester context and
+-        // persistent D-Bus object before the daemon claims its bus name.
+-        for (const auto& responder : discovery.devices())
++        ctx.request_name(dbusServiceName);
++        busNameClaimed = true;
++
++        for (auto& [path, responder] : responders)
+         {
+-            if (responder.transport != TransportType::MCTP)
+-            {
+-                continue;
+-            }
+-            responders.emplace_back(
+-                std::make_unique<DBusResponder>(ctx, responder));
++            responder->emitAdded();
+         }
+-
+-        // Request D-Bus name after initial discovery.
+-        ctx.request_name(dbusServiceName);
+     }());
+ 
+     // Run the sdbusplus async context for parallel coroutine execution

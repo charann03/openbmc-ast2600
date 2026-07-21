@@ -1,0 +1,3311 @@
+From 4833c1fa7c315e1b314d085120ee781940ebccac Mon Sep 17 00:00:00 2001
+From: Daniil Egranov <daniil.egranov@arm.com>
+Date: Fri, 12 Jun 2026 18:53:19 -0500
+Subject: [PATCH 1/2] requester: Add MCTP SPDM sessions
+
+Add an MCTP-backed libspdm requester for discovered SPDM responders.
+
+- Add AF_MCTP transport for SPDM and secured MCTP traffic.
+- Validate AF_MCTP response source before passing to libspdm.
+- Discover MCTP responders and export one D-Bus object per EID.
+- Export requester operations on xyz.openbmc_project.spdmd.Control.
+- Provide CreateSession, CloseSession, and GetSignedMeasurements.
+- Export cached responder state through spdmd.ResponderData.
+- Create secure libspdm sessions with a requested certificate slot.
+- Close existing sessions before creating a replacement session.
+- Retry timed-out SPDM exchanges with one reserved MCTP tag.
+- Recover cleanly after exhausted retries or session-close failures.
+- Cache certificate chains and certificate digests by slot.
+- Fetch alternate slot certificates for measurement verification.
+- Request signed measurements over the active secure session.
+- Accept 255 as the SPDM ALL_MEASUREMENTS operation.
+- Decode SPDM measurement records into D-Bus measurement blocks.
+- Export capabilities, algorithms, slot mask, and SPDM version.
+- Export certificate chain, PEM chain, digest, and bank data.
+- Export measurement record, nonce, content state, and counts.
+- Track active session IDs and responder status on D-Bus.
+- Surface SPDM ERROR responses through ResponseError properties.
+- Map argument, transport, response, and internal failures.
+- Configure requester algorithm and SPDM version selections.
+- Link spdmd with libspdm requester and crypto libraries.
+
+Expose measurement signing certificate chain fields on the
+responder data interface.
+
+Upstream-Status: Pending
+
+Signed-off-by: Daniil Egranov <daniil.egranov@arm.com>
+Change-Id: I718d6bb099a29109527423a0fdffc584738a1adc
+---
+ meson.build                            |   30 +-
+ requester/dbus_responder.cpp           | 1185 ++++++++++++++++++++++++
+ requester/dbus_responder.hpp           |  286 ++++++
+ requester/mctp_spdm_transport.cpp      |  303 ++++++
+ requester/mctp_spdm_transport.hpp      |   54 ++
+ requester/mctp_transport_discovery.cpp |    9 +-
+ requester/spdm_discovery.cpp           |    4 +-
+ requester/spdm_discovery.hpp           |    9 +-
+ requester/spdm_requester.cpp           |  847 +++++++++++++++++
+ requester/spdm_requester.hpp           |  258 ++++++
+ requester/spdmd.cpp                    |   21 +-
+ requester/utils/mapper.cpp             |   32 +-
+ requester/utils/mapper.hpp             |    2 +-
+ tests/test_spdm_discovery.cpp          |    4 +-
+ 14 files changed, 2998 insertions(+), 46 deletions(-)
+ create mode 100644 requester/dbus_responder.cpp
+ create mode 100644 requester/dbus_responder.hpp
+ create mode 100644 requester/mctp_spdm_transport.cpp
+ create mode 100644 requester/mctp_spdm_transport.hpp
+ create mode 100644 requester/spdm_requester.cpp
+ create mode 100644 requester/spdm_requester.hpp
+
+diff --git a/meson.build b/meson.build
+index b361395..b1a344e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -15,19 +15,43 @@ phosphor_dbus_interfaces_dep = dependency('phosphor-dbus-interfaces')
+ phosphor_logging_dep = dependency('phosphor-logging')
+ sdbusplus_dep = dependency('sdbusplus')
+ systemd_dep = dependency('systemd')
++openssl_dep = dependency('openssl')
++cpp = meson.get_compiler('cpp')
++
++libspdm_deps = [
++    cpp.find_library('spdm_requester_lib', required: true),
++    cpp.find_library('spdm_common_lib', required: true),
++    cpp.find_library('spdm_secured_message_lib', required: true),
++    cpp.find_library('spdm_transport_mctp_lib', required: true),
++    cpp.find_library('spdm_crypt_lib', required: true),
++    cpp.find_library('spdm_crypt_ext_lib', required: true),
++    cpp.find_library('cryptlib_openssl', required: true),
++    cpp.find_library('rnglib', required: true),
++    cpp.find_library('malloclib', required: true),
++    cpp.find_library('memlib', required: true),
++    cpp.find_library('debuglib_null', required: true),
++    cpp.find_library('platform_lib_null', required: true),
++    cpp.find_library('spdm_device_secret_lib_null', required: true),
++]
+ 
+ spdmd_deps = [
+     phosphor_dbus_interfaces_dep,
+     phosphor_logging_dep,
+     sdbusplus_dep,
+-]
++    openssl_dep,
++] + libspdm_deps
++spdm_sys_root = meson.get_external_property('sys_root', '')
++spdm_internal_inc = '-I' + spdm_sys_root + get_option('prefix') + '/include/libspdm'
++
+ spdmd_includes = include_directories('requester')
+ 
+ spdmd_src = [
+     'requester/spdm_discovery.cpp',
+     'requester/mctp_transport_discovery.cpp',
+-    'requester/tcp_transport_discovery.cpp',
+     'requester/utils/mapper.cpp',
++    'requester/mctp_spdm_transport.cpp',
++    'requester/spdm_requester.cpp',
++    'requester/dbus_responder.cpp',
+ ]
+ 
+ spdmd_lib = static_library(
+@@ -35,6 +59,7 @@ spdmd_lib = static_library(
+     spdmd_src,
+     dependencies: spdmd_deps,
+     include_directories: spdmd_includes,
++    cpp_args: [spdm_internal_inc],
+ )
+ 
+ install_data(
+@@ -48,6 +73,7 @@ executable(
+     link_with: spdmd_lib,
+     dependencies: spdmd_deps,
+     include_directories: spdmd_includes,
++    cpp_args: [spdm_internal_inc],
+     install: true,
+     install_dir: get_option('libexecdir') / 'spdm',
+ )
+diff --git a/requester/dbus_responder.cpp b/requester/dbus_responder.cpp
+new file mode 100644
+index 0000000..d52333c
+--- /dev/null
++++ b/requester/dbus_responder.cpp
+@@ -0,0 +1,1185 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright OpenBMC Authors
++
++#include "dbus_responder.hpp"
++
++#include "spdmd.hpp"
++
++#include <libspdm/industry_standard/spdm.h>
++#include <libspdm/library/spdm_crypt_lib.h>
++#include <openssl/bio.h>
++#include <openssl/pem.h>
++#include <openssl/x509.h>
++#include <phosphor-logging/lg2.hpp>
++#include <sdbusplus/message.hpp>
++#include <systemd/sd-bus.h>
++#include <xyz/openbmc_project/Common/error.hpp>
++
++#include <algorithm>
++#include <charconv>
++#include <ctime>
++#include <memory>
++#include <sstream>
++#include <stdexcept>
++
++namespace spdm
++{
++PHOSPHOR_LOG2_USING;
++
++namespace
++{
++using InvalidArgument =
++    sdbusplus::xyz::openbmc_project::Common::Error::InvalidArgument;
++
++constexpr size_t maxSpdmSlotId = 7;
++constexpr uint8_t spdmMessageVersion14 = 0x14;
++
++constexpr auto invalidArgumentError =
++    "xyz.openbmc_project.spdmd.Error.InvalidArgument";
++constexpr auto responseErrorName =
++    "xyz.openbmc_project.spdmd.Error.ResponseError";
++constexpr auto transportErrorName =
++    "xyz.openbmc_project.spdmd.Error.TransportError";
++constexpr auto internalFailureError =
++    "xyz.openbmc_project.spdmd.Error.InternalFailure";
++
++constexpr std::string_view base64Table =
++    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++
++constexpr auto controlTypeRequester =
++    "xyz.openbmc_project.spdmd.Control.Type.Requester";
++
++constexpr auto responderStatusReady =
++    "xyz.openbmc_project.spdmd.ResponderData.Status.Ready";
++constexpr auto responderMeasurementHashAlgoSha256 =
++    "xyz.openbmc_project.spdmd.ResponderData.MeasurementHashAlgorithm.SHA256";
++constexpr auto responderMeasurementHashAlgoSha384 =
++    "xyz.openbmc_project.spdmd.ResponderData.MeasurementHashAlgorithm.SHA384";
++constexpr auto responderMeasurementHashAlgoSha512 =
++    "xyz.openbmc_project.spdmd.ResponderData.MeasurementHashAlgorithm.SHA512";
++constexpr auto responderMeasurementHashAlgoUnknown =
++    "xyz.openbmc_project.spdmd.ResponderData.MeasurementHashAlgorithm.Unknown";
++constexpr auto responderBaseHashAlgoSha256 =
++    "xyz.openbmc_project.spdmd.ResponderData.BaseHashAlgorithm.SHA256";
++constexpr auto responderBaseHashAlgoSha384 =
++    "xyz.openbmc_project.spdmd.ResponderData.BaseHashAlgorithm.SHA384";
++constexpr auto responderBaseHashAlgoSha512 =
++    "xyz.openbmc_project.spdmd.ResponderData.BaseHashAlgorithm.SHA512";
++constexpr auto responderBaseHashAlgoUnknown =
++    "xyz.openbmc_project.spdmd.ResponderData.BaseHashAlgorithm.Unknown";
++constexpr auto responderBaseAsymAlgoEcdsaP256 =
++    "xyz.openbmc_project.spdmd.ResponderData.BaseAsymAlgorithm.ECDSA_ECC_NIST_P256";
++constexpr auto responderBaseAsymAlgoUnknown =
++    "xyz.openbmc_project.spdmd.ResponderData.BaseAsymAlgorithm.Unknown";
++
++constexpr std::string_view redfishHashAlgoSha256 = "SHA-256";
++constexpr std::string_view redfishHashAlgoSha384 = "SHA-384";
++constexpr std::string_view redfishHashAlgoSha512 = "SHA-512";
++constexpr std::string_view redfishAsymAlgoEcdsaP256 = "ECDSA_ECC_NIST_P256";
++constexpr std::string_view redfishAsymAlgoUnknown = "Unknown";
++
++/**
++ * @brief Return the MCTP responder info or throw if the transport is wrong.
++ */
++const MctpResponderInfo& getMctpInfo(const ResponderInfo& responder)
++{
++    return std::get<MctpResponderInfo>(responder.info);
++}
++
++/**
++ * @brief Convert one hex digit to its numeric value.
++ */
++uint8_t fromHex(char ch)
++{
++    if (ch >= '0' && ch <= '9')
++    {
++        return static_cast<uint8_t>(ch - '0');
++    }
++    if (ch >= 'a' && ch <= 'f')
++    {
++        return static_cast<uint8_t>(ch - 'a' + 10);
++    }
++    if (ch >= 'A' && ch <= 'F')
++    {
++        return static_cast<uint8_t>(ch - 'A' + 10);
++    }
++
++    throw InvalidArgument();
++}
++
++/**
++ * @brief Append a C++ value to a manual D-Bus property reply.
++ */
++template <typename T>
++int appendProperty(sd_bus_message* reply, const T& value)
++{
++    auto message = sdbusplus::message_t{reply};
++    message.append(value);
++    return 1;
++}
++
++/**
++ * @brief Convert an SPDM hash algorithm bit to a D-Bus enum string.
++ */
++std::string hashAlgorithmName(uint32_t algorithm)
++{
++    if ((algorithm & SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_256) != 0)
++    {
++        return responderMeasurementHashAlgoSha256;
++    }
++    if ((algorithm & SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_384) != 0)
++    {
++        return responderMeasurementHashAlgoSha384;
++    }
++    if ((algorithm & SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_512) != 0)
++    {
++        return responderMeasurementHashAlgoSha512;
++    }
++
++    return responderMeasurementHashAlgoUnknown;
++}
++
++/**
++ * @brief Convert an SPDM base hash algorithm bit to a D-Bus enum string.
++ */
++std::string baseHashAlgorithmName(uint32_t algorithm)
++{
++    if ((algorithm & SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_256) != 0)
++    {
++        return responderBaseHashAlgoSha256;
++    }
++    if ((algorithm & SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_384) != 0)
++    {
++        return responderBaseHashAlgoSha384;
++    }
++    if ((algorithm & SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_512) != 0)
++    {
++        return responderBaseHashAlgoSha512;
++    }
++
++    return responderBaseHashAlgoUnknown;
++}
++
++/**
++ * @brief Convert an SPDM base asymmetric algorithm to a D-Bus enum string.
++ */
++std::string baseAsymAlgorithmName(uint32_t algorithm)
++{
++    if ((algorithm &
++         SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256) != 0)
++    {
++        return responderBaseAsymAlgoEcdsaP256;
++    }
++
++    return responderBaseAsymAlgoUnknown;
++}
++
++/**
++ * @brief Convert an SPDM base hash algorithm to the legacy method enum.
++ */
++std::string baseHashMethodName(uint32_t algorithm)
++{
++    if ((algorithm & SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_256) != 0)
++    {
++        return std::string(redfishHashAlgoSha256);
++    }
++    if ((algorithm & SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_384) != 0)
++    {
++        return std::string(redfishHashAlgoSha384);
++    }
++    if ((algorithm & SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_512) != 0)
++    {
++        return std::string(redfishHashAlgoSha512);
++    }
++
++    return {};
++}
++
++/**
++ * @brief Convert an SPDM signing algorithm to the legacy method enum.
++ */
++std::string signingMethodName(uint32_t algorithm)
++{
++    if ((algorithm &
++         SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256) != 0)
++    {
++        return std::string(redfishAsymAlgoEcdsaP256);
++    }
++
++    return std::string(redfishAsymAlgoUnknown);
++}
++
++/**
++ * @brief Convert an SPDM version number to the protocol byte form.
++ */
++uint8_t versionByte(uint16_t version)
++{
++    return static_cast<uint8_t>(version >> SPDM_VERSION_NUMBER_SHIFT_BIT);
++}
++
++/**
++ * @brief Convert an SPDM version number to a human readable string.
++ */
++std::string versionString(uint16_t version)
++{
++    const uint8_t versionNumber = versionByte(version);
++
++    if (versionNumber == 0)
++    {
++        return {};
++    }
++
++    std::ostringstream stream;
++    stream << static_cast<unsigned>((versionNumber >> 4) & 0xF) << '.'
++           << static_cast<unsigned>(versionNumber & 0xF);
++
++    return stream.str();
++}
++
++/**
++ * @brief Return the certificate bank visible for this negotiated version.
++ */
++uint8_t certificateBankForVersion(uint8_t spdmVersion)
++{
++    if (spdmVersion < spdmMessageVersion14)
++    {
++        return 0;
++    }
++
++    /* Slot management is not implemented, so bank 0 is the current bank. */
++    return 0;
++}
++
++/**
++ * @brief Convert an SPDM certificate chain buffer to PEM certificates.
++ */
++std::string certificateChainToPem(const std::vector<uint8_t>& certChain,
++                                  uint32_t baseHashAlgo)
++{
++    const size_t hashSize = libspdm_get_hash_size(baseHashAlgo);
++    const size_t certOffset = sizeof(spdm_cert_chain_t) + hashSize;
++    if (certChain.size() < certOffset)
++    {
++        throw std::runtime_error("SPDM certificate chain is truncated");
++    }
++
++    const unsigned char* cursor = certChain.data() + certOffset;
++    long remaining = static_cast<long>(certChain.size() - certOffset);
++    std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()),
++                                                  BIO_free);
++    if (!bio)
++    {
++        throw std::runtime_error("Failed to allocate certificate BIO");
++    }
++
++    while (remaining > 0)
++    {
++        const unsigned char* before = cursor;
++        std::unique_ptr<X509, decltype(&X509_free)> cert(
++            d2i_X509(nullptr, &cursor, remaining), X509_free);
++        if (!cert || cursor == before)
++        {
++            throw std::runtime_error("Failed to parse SPDM certificate DER");
++        }
++
++        if (PEM_write_bio_X509(bio.get(), cert.get()) != 1)
++        {
++            throw std::runtime_error("Failed to encode SPDM certificate PEM");
++        }
++
++        remaining -= static_cast<long>(cursor - before);
++    }
++
++    char* pemData = nullptr;
++    const long pemSize = BIO_get_mem_data(bio.get(), &pemData);
++    if (pemSize <= 0 || pemData == nullptr)
++    {
++        return {};
++    }
++
++    return std::string(pemData, static_cast<size_t>(pemSize));
++}
++} // namespace
++
++const sdbusplus::vtable_t DBusResponder::controlVtable[] = {
++    sdbusplus::vtable::start(),
++    sdbusplus::vtable::property(
++        "Type", "s", DBusResponder::getControlType,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::method("CreateSession", "t", "u",
++                              DBusResponder::createSessionCallback),
++    sdbusplus::vtable::method("CloseSession", "", "",
++                              DBusResponder::closeSessionCallback),
++    sdbusplus::vtable::method("GetSignedMeasurements", "atst", "osssss",
++                              DBusResponder::getSignedMeasurementsCallback),
++    sdbusplus::vtable::end(),
++};
++
++const sdbusplus::vtable_t DBusResponder::responseErrorVtable[] = {
++    sdbusplus::vtable::start(),
++    sdbusplus::vtable::property(
++        "Valid", "b", DBusResponder::getResponseErrorValid,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "Operation", "s", DBusResponder::getResponseErrorOperation,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "SessionId", "u", DBusResponder::getResponseErrorSessionId,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "ErrorCode", "y", DBusResponder::getResponseErrorCode,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::end(),
++};
++
++const sdbusplus::vtable_t DBusResponder::responderDataVtable[] = {
++    sdbusplus::vtable::start(),
++    sdbusplus::vtable::property(
++        "Capabilities", "u", DBusResponder::getResponderCapabilities,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "CertificatePemChain", "s",
++        DBusResponder::getResponderCertificatePemChain,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "MeasurementHashAlgorithm", "s",
++        DBusResponder::getResponderMeasurementHashAlgorithm,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "BaseHashAlgorithm", "s", DBusResponder::getResponderBaseHashAlgorithm,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "BaseAsymAlgorithm", "s", DBusResponder::getResponderBaseAsymAlgorithm,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "CertificateChain", "ay", DBusResponder::getResponderCertificateChain,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "CertificateDigest", "ay", DBusResponder::getResponderCertificateDigest,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "CertificateBank", "y", DBusResponder::getResponderCertificateBank,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "CertificateSlotMask", "y",
++        DBusResponder::getResponderCertificateSlotMask,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "LastUpdate", "t", DBusResponder::getResponderLastUpdate,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "MeasurementBlocks", "a(yyyay)",
++        DBusResponder::getResponderMeasurementBlocks,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "MeasurementCount", "y", DBusResponder::getResponderMeasurementCount,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "ContentChanged", "y", DBusResponder::getResponderContentChanged,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "MeasurementsSignature", "ay",
++        DBusResponder::getResponderMeasurementsSignature,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "MeasurementsSignatureSlot", "y",
++        DBusResponder::getResponderMeasurementsSignatureSlot,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "MeasurementSigningCertificateChain", "ay",
++        DBusResponder::getResponderMeasurementSigningCertificateChain,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "MeasurementSigningCertificatePemChain", "s",
++        DBusResponder::getResponderMeasurementSigningCertificatePemChain,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "MeasurementSigningCertificateDigest", "ay",
++        DBusResponder::getResponderMeasurementSigningCertificateDigest,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "Nonce", "ay", DBusResponder::getResponderNonce,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "SessionId", "au", DBusResponder::getResponderSessionId,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "MeasurementRecord", "ay", DBusResponder::getResponderMeasurementRecord,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "CertificateSlot", "y", DBusResponder::getResponderCertificateSlot,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "Status", "s", DBusResponder::getResponderStatus,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::property(
++        "SPDMVersion", "s", DBusResponder::getResponderSPDMVersion,
++        sdbusplus::vtable::property_::emits_change),
++    sdbusplus::vtable::end(),
++};
++
++/**
++ * @brief Build the attestation object path for a discovered responder.
++ */
++sdbusplus::message::object_path DBusResponder::makeObjectPath(
++    const ResponderInfo& responder)
++{
++    const auto& mctp = getMctpInfo(responder);
++
++    std::ostringstream path;
++    path << objManagerPath << "/mctp/" << mctp.networkId << '/'
++         << static_cast<unsigned>(mctp.eid);
++    return sdbusplus::message::object_path(path.str());
++}
++
++/**
++ * @brief Construct the D-Bus object and its requester state.
++ */
++DBusResponder::DBusResponder(sdbusplus::async::context& ctx,
++                             const ResponderInfo& responder) :
++    DBusResponderInterfaces(
++        ctx, makeObjectPath(responder),
++        attestationCommon::ComponentIntegrity::properties_t{
++            true,
++            attestationCommon::ComponentIntegrity::SecurityTechnologyType::SPDM,
++            "SPDM", 0},
++        attestationCommon::IdentityAuthentication::properties_t{}),
++    objectPath(makeObjectPath(responder)), requester(getMctpInfo(responder)),
++    controlInterface(ctx.get_bus(), objectPath.str.c_str(), controlInterfaceName,
++                     controlVtable, this),
++    responseErrorInterface(ctx.get_bus(), objectPath.str.c_str(),
++                           responseErrorInterfaceName, responseErrorVtable,
++                           this),
++    responderDataInterface(ctx.get_bus(), objectPath.str.c_str(),
++                           responderDataInterfaceName, responderDataVtable,
++                           this)
++{}
++
++/**
++ * @brief Convert the nonce method argument from hex to bytes.
++ */
++std::array<uint8_t, 32> DBusResponder::parseNonce(const std::string& nonce)
++{
++    if (nonce.size() != 64)
++    {
++        throw InvalidArgument();
++    }
++
++    std::array<uint8_t, 32> result = {};
++    for (size_t i = 0; i < result.size(); ++i)
++    {
++        result[i] = static_cast<uint8_t>((fromHex(nonce[i * 2]) << 4) |
++                                         fromHex(nonce[i * 2 + 1]));
++    }
++
++    return result;
++}
++
++/**
++ * @brief Encode binary data as Base64 for the D-Bus API.
++ */
++std::string DBusResponder::base64Encode(const std::vector<uint8_t>& data)
++{
++    std::string output;
++    output.reserve(((data.size() + 2) / 3) * 4);
++
++    for (size_t i = 0; i < data.size(); i += 3)
++    {
++        const uint32_t octet0 = data[i];
++        const uint32_t octet1 = (i + 1 < data.size()) ? data[i + 1] : 0;
++        const uint32_t octet2 = (i + 2 < data.size()) ? data[i + 2] : 0;
++        const uint32_t triple = (octet0 << 16) | (octet1 << 8) | octet2;
++
++        output.push_back(base64Table[(triple >> 18) & 0x3f]);
++        output.push_back(base64Table[(triple >> 12) & 0x3f]);
++        output.push_back((i + 1 < data.size()) ?
++                             base64Table[(triple >> 6) & 0x3f] :
++                             '=');
++        output.push_back((i + 2 < data.size()) ? base64Table[triple & 0x3f] :
++                                                 '=');
++    }
++
++    return output;
++}
++
++/**
++ * @brief Return the Control.Type property.
++ */
++int DBusResponder::getControlType(sd_bus*, const char*, const char*,
++                                  const char*, sd_bus_message* reply,
++                                  void*, sd_bus_error*)
++{
++    return sd_bus_message_append(reply, "s", controlTypeRequester);
++}
++
++/**
++ * @brief Return the ResponseError.Valid property.
++ */
++int DBusResponder::getResponseErrorValid(sd_bus* /*bus*/,
++                                         const char* /*path*/,
++                                         const char* /*interface*/,
++                                         const char* /*property*/,
++                                         sd_bus_message* reply, void* context,
++                                         sd_bus_error* /*dbusError*/)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "b", self->responseError.valid);
++}
++
++/**
++ * @brief Return the ResponseError.Operation property.
++ */
++int DBusResponder::getResponseErrorOperation(sd_bus* /*bus*/,
++                                             const char* /*path*/,
++                                             const char* /*interface*/,
++                                             const char* /*property*/,
++                                             sd_bus_message* reply,
++                                             void* context,
++                                             sd_bus_error* /*dbusError*/)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "s",
++                                 self->responseError.operation.c_str());
++}
++
++/**
++ * @brief Return the ResponseError.SessionId property.
++ */
++int DBusResponder::getResponseErrorSessionId(sd_bus* /*bus*/,
++                                             const char* /*path*/,
++                                             const char* /*interface*/,
++                                             const char* /*property*/,
++                                             sd_bus_message* reply,
++                                             void* context,
++                                             sd_bus_error* /*dbusError*/)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "u", self->responseError.sessionId);
++}
++
++/**
++ * @brief Return the ResponseError.ErrorCode property.
++ */
++int DBusResponder::getResponseErrorCode(sd_bus* /*bus*/,
++                                        const char* /*path*/,
++                                        const char* /*interface*/,
++                                        const char* /*property*/,
++                                        sd_bus_message* reply, void* context,
++                                        sd_bus_error* /*dbusError*/)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "y", self->responseError.errorCode);
++}
++
++/**
++ * @brief Clear the exported SPDM response error properties.
++ */
++void DBusResponder::clearResponseError()
++{
++    setResponseError({});
++}
++
++/**
++ * @brief Export the latest SPDM response error properties.
++ */
++void DBusResponder::setResponseError(const SPDMResponseErrorInfo& errorInfo)
++{
++    responseError = errorInfo;
++    responseErrorInterface.property_changed("Valid");
++    responseErrorInterface.property_changed("Operation");
++    responseErrorInterface.property_changed("SessionId");
++    responseErrorInterface.property_changed("ErrorCode");
++}
++
++/**
++ * @brief Emit changes for all Responder snapshot properties.
++ */
++void DBusResponder::emitResponderPropertiesChanged()
++{
++    responderDataInterface.property_changed("Capabilities");
++    responderDataInterface.property_changed("CertificatePemChain");
++    responderDataInterface.property_changed("MeasurementHashAlgorithm");
++    responderDataInterface.property_changed("BaseHashAlgorithm");
++    responderDataInterface.property_changed("BaseAsymAlgorithm");
++    responderDataInterface.property_changed("CertificateChain");
++    responderDataInterface.property_changed("CertificateDigest");
++    responderDataInterface.property_changed("CertificateBank");
++    responderDataInterface.property_changed("CertificateSlotMask");
++    responderDataInterface.property_changed("LastUpdate");
++    responderDataInterface.property_changed("MeasurementBlocks");
++    responderDataInterface.property_changed("MeasurementCount");
++    responderDataInterface.property_changed("ContentChanged");
++    responderDataInterface.property_changed("MeasurementsSignature");
++    responderDataInterface.property_changed("MeasurementsSignatureSlot");
++    responderDataInterface.property_changed("MeasurementSigningCertificateChain");
++    responderDataInterface.property_changed("MeasurementSigningCertificatePemChain");
++    responderDataInterface.property_changed("MeasurementSigningCertificateDigest");
++    responderDataInterface.property_changed("Nonce");
++    responderDataInterface.property_changed("SessionId");
++    responderDataInterface.property_changed("MeasurementRecord");
++    responderDataInterface.property_changed("CertificateSlot");
++    responderDataInterface.property_changed("Status");
++    responderDataInterface.property_changed("SPDMVersion");
++}
++
++/**
++ * @brief Clear all responder snapshot properties for D-Bus.
++ */
++void DBusResponder::clearResponderData()
++{
++    responderData = ResponderData{};
++    emitResponderPropertiesChanged();
++}
++
++/**
++ * @brief Store negotiated session data for D-Bus.
++ */
++void DBusResponder::updateResponderSessionData(uint8_t slotId)
++{
++    const auto negotiatedInfo = requester.getNegotiatedInfo();
++    const auto sessionInfo = requester.getSessionInfo();
++    const auto& certChain = requester.getCertificateChain(slotId);
++
++    responderData.capabilities = negotiatedInfo.capabilities;
++    responderData.certificatePemChain = certificateChainToPem(
++        certChain, negotiatedInfo.baseHashAlgo);
++    responderData.certificateChain = certChain;
++    responderData.certificateDigest = requester.getCertificateDigest(slotId);
++    responderData.certificateBank = certificateBankForVersion(
++        versionByte(negotiatedInfo.version));
++    responderData.certificateSlotMask = requester.getSlotMask();
++    responderData.measurementHashAlgorithm =
++        hashAlgorithmName(negotiatedInfo.measurementHashAlgo);
++    responderData.baseHashAlgorithm = baseHashAlgorithmName(
++        negotiatedInfo.baseHashAlgo);
++    responderData.baseAsymAlgorithm = baseAsymAlgorithmName(
++        negotiatedInfo.baseAsymAlgo);
++    responderData.lastUpdate = static_cast<uint64_t>(std::time(nullptr));
++    responderData.measurementBlocks.clear();
++    responderData.measurementCount = 0;
++    responderData.contentChanged = 0;
++    responderData.measurementsSignature.clear();
++    responderData.measurementsSignatureSlot = 0;
++    responderData.measurementSigningCertificateChain.clear();
++    responderData.measurementSigningCertificatePemChain.clear();
++    responderData.measurementSigningCertificateDigest.clear();
++    responderData.nonce.clear();
++    responderData.sessionId.clear();
++    if (sessionInfo.established)
++    {
++        responderData.sessionId.push_back(sessionInfo.sessionId);
++    }
++    responderData.measurementRecord.clear();
++    responderData.certificateSlot = slotId;
++    responderData.status = responderStatusReady;
++    responderData.version = versionString(negotiatedInfo.version);
++}
++
++/**
++ * @brief Store the latest responder protocol data for D-Bus.
++ */
++void DBusResponder::updateResponderData(
++    uint8_t slotId, const SPDMMeasurementResult& measurementResult)
++{
++    const auto sessionInfo = requester.getSessionInfo();
++    const uint8_t sessionSlotId = sessionInfo.established ?
++                                      sessionInfo.slotId : slotId;
++
++    updateResponderSessionData(sessionSlotId);
++
++    for (const auto& block : measurementResult.blocks)
++    {
++        responderData.measurementBlocks.emplace_back(
++            block.index, block.specification, block.type, block.value);
++    }
++    responderData.measurementCount = measurementResult.numberOfBlocks;
++    responderData.contentChanged = measurementResult.contentChanged;
++    responderData.measurementsSignature.clear();
++    responderData.measurementsSignatureSlot = 0;
++    responderData.measurementSigningCertificateChain.clear();
++    responderData.measurementSigningCertificatePemChain.clear();
++    responderData.measurementSigningCertificateDigest.clear();
++    responderData.nonce = measurementResult.responderNonce;
++    responderData.measurementRecord = measurementResult.measurementRecord;
++
++    emitResponderPropertiesChanged();
++}
++
++/**
++ * @brief Return the ResponderData.Capabilities property.
++ */
++int DBusResponder::getResponderCapabilities(sd_bus*, const char*, const char*,
++                                            const char*, sd_bus_message* reply,
++                                            void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "u", self->responderData.capabilities);
++}
++
++/**
++ * @brief Return the ResponderData.CertificatePemChain property.
++ */
++int DBusResponder::getResponderCertificatePemChain(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(
++        reply, "s", self->responderData.certificatePemChain.c_str());
++}
++
++/**
++ * @brief Return the ResponderData.MeasurementHashAlgorithm property.
++ */
++int DBusResponder::getResponderMeasurementHashAlgorithm(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(
++        reply, "s", self->responderData.measurementHashAlgorithm.c_str());
++}
++
++/**
++ * @brief Return the ResponderData.BaseHashAlgorithm property.
++ */
++int DBusResponder::getResponderBaseHashAlgorithm(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "s",
++                                 self->responderData.baseHashAlgorithm.c_str());
++}
++
++/**
++ * @brief Return the ResponderData.BaseAsymAlgorithm property.
++ */
++int DBusResponder::getResponderBaseAsymAlgorithm(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "s",
++                                 self->responderData.baseAsymAlgorithm.c_str());
++}
++
++/**
++ * @brief Return the ResponderData.CertificateChain property.
++ */
++int DBusResponder::getResponderCertificateChain(sd_bus*, const char*,
++                                                const char*, const char*,
++                                                sd_bus_message* reply,
++                                                void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(reply, self->responderData.certificateChain);
++}
++
++/**
++ * @brief Return the ResponderData.CertificateDigest property.
++ */
++int DBusResponder::getResponderCertificateDigest(sd_bus*, const char*,
++                                                 const char*, const char*,
++                                                 sd_bus_message* reply,
++                                                 void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(reply, self->responderData.certificateDigest);
++}
++
++/**
++ * @brief Return the ResponderData.CertificateBank property.
++ */
++int DBusResponder::getResponderCertificateBank(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "y",
++                                 self->responderData.certificateBank);
++}
++
++/**
++ * @brief Return the ResponderData.CertificateSlotMask property.
++ */
++int DBusResponder::getResponderCertificateSlotMask(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(
++        reply, "y", self->responderData.certificateSlotMask);
++}
++
++/**
++ * @brief Return the ResponderData.LastUpdate property.
++ */
++int DBusResponder::getResponderLastUpdate(sd_bus*, const char*, const char*,
++                                          const char*, sd_bus_message* reply,
++                                          void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "t", self->responderData.lastUpdate);
++}
++
++/**
++ * @brief Return the ResponderData.MeasurementBlocks property.
++ */
++int DBusResponder::getResponderMeasurementBlocks(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(reply, self->responderData.measurementBlocks);
++}
++
++/**
++ * @brief Return the ResponderData.MeasurementCount property.
++ */
++int DBusResponder::getResponderMeasurementCount(sd_bus*, const char*,
++                                                const char*, const char*,
++                                                sd_bus_message* reply,
++                                                void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "y",
++                                 self->responderData.measurementCount);
++}
++
++/**
++ * @brief Return the ResponderData.ContentChanged property.
++ */
++int DBusResponder::getResponderContentChanged(sd_bus*, const char*,
++                                              const char*, const char*,
++                                              sd_bus_message* reply,
++                                              void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "y",
++                                 self->responderData.contentChanged);
++}
++
++/**
++ * @brief Return the ResponderData.MeasurementsSignature property.
++ */
++int DBusResponder::getResponderMeasurementsSignature(sd_bus*, const char*,
++                                                     const char*, const char*,
++                                                     sd_bus_message* reply,
++                                                     void* context,
++                                                     sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(reply, self->responderData.measurementsSignature);
++}
++
++/**
++ * @brief Return the ResponderData.MeasurementsSignatureSlot property.
++ */
++int DBusResponder::getResponderMeasurementsSignatureSlot(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(
++        reply, "y", self->responderData.measurementsSignatureSlot);
++}
++
++/**
++ * @brief Return the ResponderData.MeasurementSigningCertificateChain property.
++ */
++int DBusResponder::getResponderMeasurementSigningCertificateChain(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(
++        reply, self->responderData.measurementSigningCertificateChain);
++}
++
++/**
++ * @brief Return the ResponderData.MeasurementSigningCertificatePemChain property.
++ */
++int DBusResponder::getResponderMeasurementSigningCertificatePemChain(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(
++        reply, "s",
++        self->responderData.measurementSigningCertificatePemChain.c_str());
++}
++
++/**
++ * @brief Return the ResponderData.MeasurementSigningCertificateDigest property.
++ */
++int DBusResponder::getResponderMeasurementSigningCertificateDigest(
++    sd_bus*, const char*, const char*, const char*, sd_bus_message* reply,
++    void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(
++        reply, self->responderData.measurementSigningCertificateDigest);
++}
++
++/**
++ * @brief Return the ResponderData.Nonce property.
++ */
++int DBusResponder::getResponderNonce(sd_bus*, const char*, const char*,
++                                     const char*, sd_bus_message* reply,
++                                     void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(reply, self->responderData.nonce);
++}
++
++/**
++ * @brief Return the ResponderData.SessionId property.
++ */
++int DBusResponder::getResponderSessionId(sd_bus*, const char*, const char*,
++                                         const char*, sd_bus_message* reply,
++                                         void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(reply, self->responderData.sessionId);
++}
++
++/**
++ * @brief Return the ResponderData.MeasurementRecord property.
++ */
++int DBusResponder::getResponderMeasurementRecord(sd_bus*, const char*,
++                                                 const char*, const char*,
++                                                 sd_bus_message* reply,
++                                                 void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return appendProperty(reply, self->responderData.measurementRecord);
++}
++
++/**
++ * @brief Return the ResponderData.CertificateSlot property.
++ */
++int DBusResponder::getResponderCertificateSlot(sd_bus*, const char*,
++                                               const char*, const char*,
++                                               sd_bus_message* reply,
++                                               void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(
++        reply, "y", self->responderData.certificateSlot);
++}
++
++/**
++ * @brief Return the ResponderData.Status property.
++ */
++int DBusResponder::getResponderStatus(sd_bus*, const char*, const char*,
++                                      const char*, sd_bus_message* reply,
++                                      void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "s", self->responderData.status.c_str());
++}
++
++/**
++ * @brief Return the ResponderData.SPDMVersion property.
++ */
++int DBusResponder::getResponderSPDMVersion(sd_bus*, const char*, const char*,
++                                           const char*, sd_bus_message* reply,
++                                           void* context, sd_bus_error*)
++{
++    const auto* self = static_cast<DBusResponder*>(context);
++    return sd_bus_message_append(reply, "s",
++                                 self->responderData.version.c_str());
++}
++
++/**
++ * @brief Handle CreateSession on Control.
++ */
++int DBusResponder::createSessionCallback(sd_bus_message* msg, void* context,
++                                         sd_bus_error* dbusError)
++{
++    auto* self = static_cast<DBusResponder*>(context);
++
++    try
++    {
++        auto message = sdbusplus::message_t{msg};
++        uint64_t slotId = 0;
++        message.read(slotId);
++        if (slotId > maxSpdmSlotId)
++        {
++            self->clearResponseError();
++            return sd_bus_error_set(
++                dbusError, invalidArgumentError,
++                "SPDM slot ID must be between 0 and 7");
++        }
++
++        self->clearResponseError();
++        self->clearResponderData();
++
++        const auto requestedSlotId = static_cast<uint8_t>(slotId);
++        const auto sessionId = self->requester.createSession(requestedSlotId);
++        self->updateResponderSessionData(requestedSlotId);
++        self->emitResponderPropertiesChanged();
++
++        auto reply = message.new_method_return();
++        reply.append(sessionId);
++        reply.method_return();
++        return 1;
++    }
++    catch (const std::invalid_argument& e)
++    {
++        self->clearResponseError();
++        error("CreateSession invalid argument: {ERROR}", "ERROR",
++              e.what());
++        return sd_bus_error_set(dbusError, invalidArgumentError, e.what());
++    }
++    catch (const SPDMResponseError& e)
++    {
++        self->setResponseError(e.info());
++        error("CreateSession response error: {ERROR}", "ERROR",
++              e.what());
++        return sd_bus_error_set(dbusError, responseErrorName, e.what());
++    }
++    catch (const SPDMTransportError& e)
++    {
++        self->clearResponseError();
++        error("CreateSession transport error: {ERROR}", "ERROR",
++              e.what());
++        self->clearResponderData();
++        return sd_bus_error_set(dbusError, transportErrorName, e.what());
++    }
++    catch (const std::exception& e)
++    {
++        self->clearResponseError();
++        error("CreateSession failed: {ERROR}", "ERROR", e.what());
++        return sd_bus_error_set(dbusError, internalFailureError, e.what());
++    }
++}
++
++/**
++ * @brief Handle CloseSession on Control.
++ */
++int DBusResponder::closeSessionCallback(sd_bus_message* msg, void* context,
++                                        sd_bus_error* dbusError)
++{
++    auto* self = static_cast<DBusResponder*>(context);
++
++    try
++    {
++        auto message = sdbusplus::message_t{msg};
++        self->clearResponseError();
++        self->requester.closeSession();
++        self->clearResponderData();
++        message.new_method_return().method_return();
++        return 1;
++    }
++    catch (const SPDMResponseError& e)
++    {
++        self->setResponseError(e.info());
++        error("CloseSession response error: {ERROR}", "ERROR",
++              e.what());
++        self->clearResponderData();
++        return sd_bus_error_set(dbusError, responseErrorName, e.what());
++    }
++    catch (const SPDMTransportError& e)
++    {
++        self->clearResponseError();
++        error("CloseSession transport error: {ERROR}", "ERROR",
++              e.what());
++        self->clearResponderData();
++        return sd_bus_error_set(dbusError, transportErrorName, e.what());
++    }
++    catch (const std::exception& e)
++    {
++        self->clearResponseError();
++        error("CloseSession failed: {ERROR}", "ERROR", e.what());
++        self->clearResponderData();
++        return sd_bus_error_set(dbusError, internalFailureError, e.what());
++    }
++}
++
++/**
++ * @brief Handle GetSignedMeasurements on Control.
++ */
++int DBusResponder::getSignedMeasurementsCallback(sd_bus_message* msg,
++                                                 void* context,
++                                                 sd_bus_error* dbusError)
++{
++    auto* self = static_cast<DBusResponder*>(context);
++
++    try
++    {
++        auto message = sdbusplus::message_t{msg};
++        std::vector<uint64_t> requestedIndices;
++        std::string nonce;
++        uint64_t slotId = 0;
++        message.read(requestedIndices, nonce, slotId);
++
++        if (slotId > maxSpdmSlotId)
++        {
++            self->clearResponseError();
++            return sd_bus_error_set(
++                dbusError, invalidArgumentError,
++                "SPDM slot ID must be between 0 and 7");
++        }
++
++        std::vector<size_t> measurementIndices;
++        measurementIndices.reserve(requestedIndices.size());
++        for (const auto index : requestedIndices)
++        {
++            measurementIndices.push_back(static_cast<size_t>(index));
++        }
++
++        self->clearResponseError();
++        const auto nonceBytes = parseNonce(nonce);
++        const auto result = self->requester.getSignedMeasurements(
++            measurementIndices, nonceBytes, static_cast<uint8_t>(slotId));
++        self->updateResponderData(static_cast<uint8_t>(slotId), result);
++        const auto negotiatedInfo = self->requester.getNegotiatedInfo();
++
++        auto reply = message.new_method_return();
++        reply.append(self->objectPath, baseHashMethodName(
++                         negotiatedInfo.baseHashAlgo),
++                     std::string(), base64Encode(result.measurementRecord),
++                     signingMethodName(negotiatedInfo.baseAsymAlgo),
++                     std::string("SPDM"));
++        reply.method_return();
++        return 1;
++    }
++    catch (const InvalidArgument&)
++    {
++        self->clearResponseError();
++        return sd_bus_error_set(dbusError, invalidArgumentError,
++                                "Invalid SPDM measurement request");
++    }
++    catch (const std::invalid_argument& e)
++    {
++        self->clearResponseError();
++        error("GetSignedMeasurements invalid argument: {ERROR}", "ERROR",
++              e.what());
++        return sd_bus_error_set(dbusError, invalidArgumentError, e.what());
++    }
++    catch (const SPDMResponseError& e)
++    {
++        self->setResponseError(e.info());
++        error("GetSignedMeasurements response error: {ERROR}", "ERROR",
++              e.what());
++        return sd_bus_error_set(dbusError, responseErrorName, e.what());
++    }
++    catch (const SPDMTransportError& e)
++    {
++        self->clearResponseError();
++        error("GetSignedMeasurements transport error: {ERROR}", "ERROR",
++              e.what());
++        self->clearResponderData();
++        return sd_bus_error_set(dbusError, transportErrorName, e.what());
++    }
++    catch (const std::exception& e)
++    {
++        self->clearResponseError();
++        error("GetSignedMeasurements failed: {ERROR}", "ERROR", e.what());
++        return sd_bus_error_set(dbusError, internalFailureError, e.what());
++    }
++}
++
++} // namespace spdm
+diff --git a/requester/dbus_responder.hpp b/requester/dbus_responder.hpp
+new file mode 100644
+index 0000000..ccc9f87
+--- /dev/null
++++ b/requester/dbus_responder.hpp
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright OpenBMC Authors
++
++#pragma once
++
++#include "spdm_discovery.hpp"
++#include "spdm_requester.hpp"
++
++#include <sdbusplus/async.hpp>
++#include <sdbusplus/server/interface.hpp>
++#include <xyz/openbmc_project/Attestation/ComponentIntegrity/aserver.hpp>
++#include <xyz/openbmc_project/Attestation/IdentityAuthentication/aserver.hpp>
++
++#include <array>
++#include <cstdint>
++#include <string>
++#include <tuple>
++#include <vector>
++
++namespace spdm
++{
++
++namespace attestation = sdbusplus::aserver::xyz::openbmc_project::attestation;
++namespace attestationCommon =
++    sdbusplus::common::xyz::openbmc_project::attestation;
++
++using DBusResponderInterfaces = sdbusplus::async::server_t<
++    class DBusResponder, attestation::ComponentIntegrity,
++    attestation::IdentityAuthentication>;
++
++using ResponderMeasurementBlock =
++    std::tuple<uint8_t, uint8_t, uint8_t, std::vector<uint8_t>>;
++
++struct ResponderData
++{
++    uint32_t capabilities = 0;
++    std::string certificatePemChain;
++    std::vector<uint8_t> certificateChain;
++    std::vector<uint8_t> certificateDigest;
++    uint8_t certificateBank = 0;
++    uint8_t certificateSlotMask = 0;
++    std::string measurementHashAlgorithm;
++    std::string baseHashAlgorithm;
++    std::string baseAsymAlgorithm;
++    uint64_t lastUpdate = 0;
++    std::vector<ResponderMeasurementBlock> measurementBlocks;
++    uint8_t measurementCount = 0;
++    uint8_t contentChanged = 0;
++    std::vector<uint8_t> measurementsSignature;
++    uint8_t measurementsSignatureSlot = 0;
++    std::vector<uint8_t> measurementSigningCertificateChain;
++    std::string measurementSigningCertificatePemChain;
++    std::vector<uint8_t> measurementSigningCertificateDigest;
++    std::vector<uint8_t> nonce;
++    std::vector<uint32_t> sessionId;
++    std::vector<uint8_t> measurementRecord;
++    uint8_t certificateSlot = 0;
++    std::string status =
++        "xyz.openbmc_project.spdmd.ResponderData.Status.NotReady";
++    std::string version;
++};
++
++/**
++ * @brief D-Bus object representing one SPDM responder.
++ */
++class DBusResponder : public DBusResponderInterfaces
++{
++  public:
++    DBusResponder(sdbusplus::async::context& ctx,
++                  const ResponderInfo& responder);
++
++  private:
++    static constexpr auto controlInterfaceName =
++        "xyz.openbmc_project.spdmd.Control";
++    static constexpr auto responseErrorInterfaceName =
++        "xyz.openbmc_project.spdmd.ResponseError";
++    static constexpr auto responderDataInterfaceName =
++        "xyz.openbmc_project.spdmd.ResponderData";
++
++    /**
++     * @brief Build the attestation object path for a discovered responder.
++     */
++    static sdbusplus::message::object_path
++        makeObjectPath(const ResponderInfo& responder);
++
++    /**
++     * @brief Convert the nonce method argument from hex to bytes.
++     */
++    static std::array<uint8_t, 32> parseNonce(const std::string& nonce);
++
++    /**
++     * @brief Encode binary data as Base64 for the D-Bus API.
++     */
++    static std::string base64Encode(const std::vector<uint8_t>& data);
++
++    /**
++     * @brief Return the Control.Type property.
++     */
++    static int getControlType(sd_bus*, const char*, const char*, const char*,
++                              sd_bus_message*, void*, sd_bus_error*);
++
++    /**
++     * @brief D-Bus callback for Control.CreateSession.
++     */
++    static int createSessionCallback(sd_bus_message* msg, void* context,
++                                     sd_bus_error* dbusError);
++
++    /**
++     * @brief D-Bus callback for Control.CloseSession.
++     */
++    static int closeSessionCallback(sd_bus_message* msg, void* context,
++                                    sd_bus_error* dbusError);
++
++    /**
++     * @brief D-Bus callback for Control.GetSignedMeasurements.
++     */
++    static int getSignedMeasurementsCallback(sd_bus_message* msg,
++                                             void* context,
++                                             sd_bus_error* dbusError);
++
++    /**
++     * @brief Return a ResponderData interface property.
++     */
++    static int getResponderCapabilities(sd_bus*, const char*, const char*,
++                                        const char*, sd_bus_message*, void*,
++                                        sd_bus_error*);
++    static int getResponderCertificatePemChain(sd_bus*, const char*,
++                                               const char*, const char*,
++                                               sd_bus_message*, void*,
++                                               sd_bus_error*);
++    static int getResponderMeasurementHashAlgorithm(sd_bus*, const char*,
++                                                    const char*, const char*,
++                                                    sd_bus_message*, void*,
++                                                    sd_bus_error*);
++    static int getResponderBaseHashAlgorithm(sd_bus*, const char*, const char*,
++                                             const char*, sd_bus_message*,
++                                             void*, sd_bus_error*);
++    static int getResponderBaseAsymAlgorithm(sd_bus*, const char*, const char*,
++                                             const char*, sd_bus_message*,
++                                             void*, sd_bus_error*);
++    static int getResponderCertificateChain(sd_bus*, const char*, const char*,
++                                            const char*, sd_bus_message*,
++                                            void*, sd_bus_error*);
++    static int getResponderCertificateDigest(sd_bus*, const char*, const char*,
++                                             const char*, sd_bus_message*,
++                                             void*, sd_bus_error*);
++    static int getResponderCertificateBank(sd_bus*, const char*, const char*,
++                                           const char*, sd_bus_message*, void*,
++                                           sd_bus_error*);
++    static int getResponderCertificateSlotMask(sd_bus*, const char*,
++                                               const char*, const char*,
++                                               sd_bus_message*, void*,
++                                               sd_bus_error*);
++    static int getResponderLastUpdate(sd_bus*, const char*, const char*,
++                                      const char*, sd_bus_message*, void*,
++                                      sd_bus_error*);
++    static int getResponderMeasurementBlocks(sd_bus*, const char*, const char*,
++                                             const char*, sd_bus_message*,
++                                             void*, sd_bus_error*);
++    static int getResponderMeasurementCount(sd_bus*, const char*, const char*,
++                                            const char*, sd_bus_message*,
++                                            void*, sd_bus_error*);
++    static int getResponderContentChanged(sd_bus*, const char*, const char*,
++                                          const char*, sd_bus_message*, void*,
++                                          sd_bus_error*);
++    static int getResponderMeasurementsSignature(sd_bus*, const char*,
++                                                 const char*, const char*,
++                                                 sd_bus_message*, void*,
++                                                 sd_bus_error*);
++    static int getResponderMeasurementsSignatureSlot(sd_bus*, const char*,
++                                                     const char*, const char*,
++                                                     sd_bus_message*, void*,
++                                                     sd_bus_error*);
++    static int getResponderMeasurementSigningCertificateChain(
++        sd_bus*, const char*, const char*, const char*, sd_bus_message*,
++        void*, sd_bus_error*);
++    static int getResponderMeasurementSigningCertificatePemChain(
++        sd_bus*, const char*, const char*, const char*, sd_bus_message*,
++        void*, sd_bus_error*);
++    static int getResponderMeasurementSigningCertificateDigest(
++        sd_bus*, const char*, const char*, const char*, sd_bus_message*,
++        void*, sd_bus_error*);
++    static int getResponderNonce(sd_bus*, const char*, const char*,
++                                 const char*, sd_bus_message*, void*,
++                                 sd_bus_error*);
++    static int getResponderSessionId(sd_bus*, const char*, const char*,
++                                     const char*, sd_bus_message*, void*,
++                                     sd_bus_error*);
++    static int getResponderMeasurementRecord(sd_bus*, const char*,
++                                             const char*, const char*,
++                                             sd_bus_message*, void*,
++                                             sd_bus_error*);
++    static int getResponderCertificateSlot(sd_bus*, const char*, const char*,
++                                           const char*, sd_bus_message*, void*,
++                                           sd_bus_error*);
++    static int getResponderStatus(sd_bus*, const char*, const char*,
++                                  const char*, sd_bus_message*, void*,
++                                  sd_bus_error*);
++    static int getResponderSPDMVersion(sd_bus*, const char*, const char*,
++                                       const char*, sd_bus_message*, void*,
++                                       sd_bus_error*);
++
++    /**
++     * @brief Return the ResponseError.Valid property.
++     */
++    static int getResponseErrorValid(sd_bus* bus, const char* path,
++                                     const char* interface,
++                                     const char* property,
++                                     sd_bus_message* reply, void* context,
++                                     sd_bus_error* dbusError);
++
++    /**
++     * @brief Return the ResponseError.Operation property.
++     */
++    static int getResponseErrorOperation(sd_bus* bus, const char* path,
++                                         const char* interface,
++                                         const char* property,
++                                         sd_bus_message* reply, void* context,
++                                         sd_bus_error* dbusError);
++
++    /**
++     * @brief Return the ResponseError.SessionId property.
++     */
++    static int getResponseErrorSessionId(sd_bus* bus, const char* path,
++                                         const char* interface,
++                                         const char* property,
++                                         sd_bus_message* reply, void* context,
++                                         sd_bus_error* dbusError);
++
++    /**
++     * @brief Return the ResponseError.ErrorCode property.
++     */
++    static int getResponseErrorCode(sd_bus* bus, const char* path,
++                                    const char* interface,
++                                    const char* property,
++                                    sd_bus_message* reply, void* context,
++                                    sd_bus_error* dbusError);
++
++    /**
++     * @brief Clear the exported SPDM response error properties.
++     */
++    void clearResponseError();
++
++    /**
++     * @brief Export the latest SPDM response error properties.
++     */
++    void setResponseError(const SPDMResponseErrorInfo& errorInfo);
++
++    /**
++     * @brief Emit changes for all ResponderData snapshot properties.
++     */
++    void emitResponderPropertiesChanged();
++
++    /**
++     * @brief Clear all responder snapshot properties for D-Bus.
++     */
++    void clearResponderData();
++
++    /**
++     * @brief Store negotiated session data for D-Bus.
++     */
++    void updateResponderSessionData(uint8_t slotId);
++
++    /**
++     * @brief Store the latest responder protocol data for D-Bus.
++     */
++    void updateResponderData(uint8_t slotId,
++                             const SPDMMeasurementResult& measurementResult);
++
++    /**
++     * @brief Register the local SPDM control and data interfaces.
++     */
++    static const sdbusplus::vtable_t controlVtable[];
++    static const sdbusplus::vtable_t responseErrorVtable[];
++    static const sdbusplus::vtable_t responderDataVtable[];
++
++    sdbusplus::message::object_path objectPath;
++    SPDMRequester requester;
++    sdbusplus::server::interface_t controlInterface;
++    sdbusplus::server::interface_t responseErrorInterface;
++    sdbusplus::server::interface_t responderDataInterface;
++    SPDMResponseErrorInfo responseError;
++    ResponderData responderData;
++};
++
++} // namespace spdm
+diff --git a/requester/mctp_spdm_transport.cpp b/requester/mctp_spdm_transport.cpp
+new file mode 100644
+index 0000000..e448019
+--- /dev/null
++++ b/requester/mctp_spdm_transport.cpp
+@@ -0,0 +1,303 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright OpenBMC Authors
++
++#include "mctp_spdm_transport.hpp"
++
++#include <linux/mctp.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++
++/* Retransmissions allowed after the initial request times out. */
++#ifndef SPDM_REQUEST_RETRY_COUNT
++#define SPDM_REQUEST_RETRY_COUNT 2U
++#endif
++
++namespace spdm
++{
++namespace
++{
++constexpr uint8_t spdmMessageType = 0x05;
++constexpr uint8_t secureMessageType = 0x06;
++constexpr uint64_t minReceiveTimeoutUs = 5000000;
++constexpr size_t requestRetryCount = SPDM_REQUEST_RETRY_COUNT;
++constexpr uint8_t mctpAddrAny = 0xff;
++
++/**
++ * @brief Convert the latest errno value into a std::runtime_error.
++ */
++std::runtime_error systemError(const char* operation)
++{
++    return std::runtime_error(std::string(operation) + ": " +
++                              std::strerror(errno));
++}
++
++} // namespace
++
++/**
++ * @brief Store the endpoint address used by later request exchanges.
++ */
++MCTPSPDMTransport::MCTPSPDMTransport(uint32_t networkId, uint8_t eid) :
++    networkId(networkId), eid(eid)
++{}
++
++/**
++ * @brief Open a fresh socket bound to the outgoing MCTP message type.
++ *
++ * Keeping the socket open through receive() lets the kernel route the reply
++ * carrying the matching message tag back to this requester.
++ */
++void MCTPSPDMTransport::openSocket(uint8_t messageType)
++{
++    closeSocket();
++
++    socketFd = socket(AF_MCTP, SOCK_DGRAM, 0);
++    if (socketFd < 0)
++    {
++        throw systemError("socket(AF_MCTP)");
++    }
++
++    sockaddr_mctp bindAddr = {};
++    bindAddr.smctp_family = AF_MCTP;
++    bindAddr.smctp_network = networkId;
++    bindAddr.smctp_addr.s_addr = mctpAddrAny;
++    bindAddr.smctp_type = messageType;
++    bindAddr.smctp_tag = MCTP_TAG_OWNER;
++
++    if (bind(socketFd, reinterpret_cast<sockaddr*>(&bindAddr),
++             sizeof(bindAddr)) < 0)
++    {
++        const auto savedErrno = errno;
++        closeSocket();
++        errno = savedErrno;
++        throw systemError("bind(AF_MCTP)");
++    }
++
++    allocateTag();
++}
++
++/**
++ * @brief Reserve one MCTP tag for the complete request and retry exchange.
++ */
++void MCTPSPDMTransport::allocateTag()
++{
++    mctp_ioc_tag_ctl2 tagControl = {};
++    tagControl.net = networkId;
++    tagControl.peer_addr = eid;
++    tagControl.local_addr = MCTP_ADDR_ANY;
++
++    if (ioctl(socketFd, SIOCMCTPALLOCTAG2, &tagControl) < 0)
++    {
++        const auto savedErrno = errno;
++        closeSocket();
++        errno = savedErrno;
++        throw systemError("ioctl(SIOCMCTPALLOCTAG2)");
++    }
++
++    requestTag = tagControl.tag;
++    requestTagAllocated = true;
++}
++
++/**
++ * @brief Close the active AF_MCTP socket, if one is open.
++ */
++void MCTPSPDMTransport::closeSocket()
++{
++    if (socketFd >= 0)
++    {
++        if (requestTagAllocated)
++        {
++            mctp_ioc_tag_ctl2 tagControl = {};
++            tagControl.net = networkId;
++            tagControl.peer_addr = eid;
++            tagControl.local_addr = MCTP_ADDR_ANY;
++            tagControl.tag = requestTag;
++            ioctl(socketFd, SIOCMCTPDROPTAG2, &tagControl);
++        }
++
++        close(socketFd);
++        socketFd = -1;
++    }
++
++    requestTag = 0;
++    requestTagAllocated = false;
++}
++
++/**
++ * @brief Close the AF_MCTP socket.
++ */
++MCTPSPDMTransport::~MCTPSPDMTransport()
++{
++    closeSocket();
++}
++
++/**
++ * @brief Send the retained request without changing its secured-message data.
++ */
++void MCTPSPDMTransport::transmitRequest()
++{
++    if (socketFd < 0 || !requestTagAllocated || requestMessage.size() <= 1)
++    {
++        throw std::runtime_error("sendto(AF_MCTP): no active request");
++    }
++
++    sockaddr_mctp addr = {};
++    addr.smctp_family = AF_MCTP;
++    addr.smctp_network = networkId;
++    addr.smctp_addr.s_addr = eid;
++    addr.smctp_type = requestMessage[0];
++    addr.smctp_tag = requestTag;
++
++    const auto* payload = requestMessage.data() + 1;
++    const auto payloadSize = requestMessage.size() - 1;
++    const auto rc = sendto(socketFd, payload, payloadSize, 0,
++                           reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
++    if (rc < 0)
++    {
++        const auto savedErrno = errno;
++        closeSocket();
++        errno = savedErrno;
++        throw systemError("sendto(AF_MCTP)");
++    }
++
++    if (static_cast<size_t>(rc) != payloadSize)
++    {
++        closeSocket();
++        throw std::runtime_error("sendto(AF_MCTP): partial send");
++    }
++}
++
++/**
++ * @brief Retain and send one type-prefixed libspdm request.
++ */
++void MCTPSPDMTransport::send(const void* message, size_t messageSize,
++                             uint64_t /*timeoutUs*/)
++{
++    if (messageSize <= 1)
++    {
++        throw std::runtime_error("sendto(AF_MCTP): missing message type");
++    }
++
++    const auto* mctpMessage = static_cast<const uint8_t*>(message);
++    if (mctpMessage[0] != spdmMessageType &&
++        mctpMessage[0] != secureMessageType)
++    {
++        throw std::runtime_error("sendto(AF_MCTP): unsupported message type");
++    }
++
++    requestMessage.assign(mctpMessage, mctpMessage + messageSize);
++    openSocket(requestMessage[0]);
++    transmitRequest();
++}
++
++/**
++ * @brief Receive the matching response and restore the libspdm MCTP type byte.
++ *
++ * The minimum timeout accommodates UART-backed MCTP running in an FVP. The
++ * per-exchange socket is closed after a response or transport failure.
++ */
++size_t MCTPSPDMTransport::receive(void* message, size_t messageSize,
++                                  uint64_t timeoutUs)
++{
++    if (messageSize <= 1)
++    {
++        throw std::runtime_error("recvfrom(AF_MCTP): buffer too small");
++    }
++
++    timeval timeout = {};
++    if (timeoutUs != 0)
++    {
++        const auto effectiveTimeoutUs =
++            timeoutUs < minReceiveTimeoutUs ? minReceiveTimeoutUs : timeoutUs;
++        timeout.tv_sec = static_cast<time_t>(effectiveTimeoutUs / 1000000);
++        timeout.tv_usec =
++            static_cast<suseconds_t>(effectiveTimeoutUs % 1000000);
++    }
++
++    if (socketFd < 0)
++    {
++        throw std::runtime_error("recvfrom(AF_MCTP): socket is not open");
++    }
++
++    if (setsockopt(socketFd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
++                   sizeof(timeout)) < 0)
++    {
++        const auto savedErrno = errno;
++        closeSocket();
++        errno = savedErrno;
++        throw systemError("setsockopt(SO_RCVTIMEO)");
++    }
++
++    auto* mctpMessage = static_cast<uint8_t*>(message);
++    size_t retries = 0;
++
++    while (true)
++    {
++        sockaddr_mctp addr = {};
++        socklen_t addrLen = sizeof(addr);
++        const auto rc = recvfrom(socketFd, mctpMessage + 1, messageSize - 1,
++                                 MSG_TRUNC, reinterpret_cast<sockaddr*>(&addr),
++                                 &addrLen);
++        if (rc < 0)
++        {
++            const auto savedErrno = errno;
++            if (savedErrno == EINTR)
++            {
++                continue;
++            }
++            if ((savedErrno == EAGAIN || savedErrno == EWOULDBLOCK) &&
++                retries < requestRetryCount)
++            {
++                ++retries;
++                transmitRequest();
++                continue;
++            }
++
++            closeSocket();
++            errno = savedErrno;
++            if (errno == EAGAIN || errno == EWOULDBLOCK)
++            {
++                throw std::runtime_error(
++                    "recvfrom(AF_MCTP): timeout after retries");
++            }
++            throw systemError("recvfrom(AF_MCTP)");
++        }
++
++        if (addr.smctp_type != spdmMessageType &&
++            addr.smctp_type != secureMessageType)
++        {
++            continue;
++        }
++
++        if (addr.smctp_network != networkId ||
++            addr.smctp_addr.s_addr != eid)
++        {
++            continue;
++        }
++
++        if ((addr.smctp_tag & MCTP_TAG_OWNER) != 0 ||
++            (addr.smctp_tag & MCTP_TAG_MASK) !=
++                (requestTag & MCTP_TAG_MASK))
++        {
++            continue;
++        }
++
++        if (static_cast<size_t>(rc) > messageSize - 1)
++        {
++            closeSocket();
++            throw std::runtime_error("recvfrom(AF_MCTP): response too large");
++        }
++
++        mctpMessage[0] = addr.smctp_type;
++        closeSocket();
++        return static_cast<size_t>(rc) + 1;
++    }
++}
++
++} // namespace spdm
+diff --git a/requester/mctp_spdm_transport.hpp b/requester/mctp_spdm_transport.hpp
+new file mode 100644
+index 0000000..ce53fa2
+--- /dev/null
++++ b/requester/mctp_spdm_transport.hpp
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright OpenBMC Authors
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace spdm
++{
++
++/**
++ * @brief Blocking, per-exchange AF_MCTP transport for one SPDM responder.
++ *
++ * A socket is opened by send() for the outgoing MCTP message type and retained
++ * until receive() obtains the corresponding response.
++ */
++class MCTPSPDMTransport
++{
++  public:
++    MCTPSPDMTransport(uint32_t networkId, uint8_t eid);
++    ~MCTPSPDMTransport();
++
++    MCTPSPDMTransport(const MCTPSPDMTransport&) = delete;
++    MCTPSPDMTransport& operator=(const MCTPSPDMTransport&) = delete;
++    MCTPSPDMTransport(MCTPSPDMTransport&&) = delete;
++    MCTPSPDMTransport& operator=(MCTPSPDMTransport&&) = delete;
++
++    /**
++     * @brief Start an exchange by sending one type-prefixed libspdm message.
++     */
++    void send(const void* message, size_t messageSize, uint64_t timeoutUs);
++
++    /**
++     * @brief Finish the active exchange and restore the libspdm type prefix.
++     */
++    size_t receive(void* message, size_t messageSize, uint64_t timeoutUs);
++
++  private:
++    void openSocket(uint8_t messageType);
++    void closeSocket();
++    void allocateTag();
++    void transmitRequest();
++
++    uint32_t networkId;
++    uint8_t eid;
++    int socketFd = -1;
++    uint8_t requestTag = 0;
++    bool requestTagAllocated = false;
++    std::vector<uint8_t> requestMessage;
++};
++
++} // namespace spdm
+diff --git a/requester/mctp_transport_discovery.cpp b/requester/mctp_transport_discovery.cpp
+index e2bb8b6..5a87a15 100644
+--- a/requester/mctp_transport_discovery.cpp
++++ b/requester/mctp_transport_discovery.cpp
+@@ -42,11 +42,14 @@ auto MCTPTransportDiscovery::discovery(SPDMDiscovery& discovery)
+                              .path(path.str)
+                              .properties();
+ 
+-        debug("Found SPDM MCTP device at {PATH}, EID={EID}", "PATH", path,
+-              "EID", endpointProps.eid);
++        debug("Found SPDM MCTP device at {PATH}, NetworkId={NET}, EID={EID}",
++              "PATH", path, "NET", endpointProps.network_id, "EID",
++              endpointProps.eid);
+ 
+         discovery.add(ResponderInfo{
+-            path, MctpResponderInfo{endpointProps.eid, uuidProps.uuid},
++            path,
++            MctpResponderInfo{endpointProps.network_id, endpointProps.eid,
++                              uuidProps.uuid},
+             TransportType::MCTP});
+     }
+ 
+diff --git a/requester/spdm_discovery.cpp b/requester/spdm_discovery.cpp
+index c68c78a..7e12f6f 100644
+--- a/requester/spdm_discovery.cpp
++++ b/requester/spdm_discovery.cpp
+@@ -24,7 +24,7 @@ auto SPDMDiscovery::run() -> sdbusplus::async::task<>
+         // Log discovered devices
+         for (const auto& device : responderInfos)
+         {
+-            info("Found SPDM device: PATH={PATH}", "PATH", device.path);
++            debug("Found SPDM device: PATH={PATH}", "PATH", device.path);
+         }
+     }
+     else
+@@ -33,7 +33,7 @@ auto SPDMDiscovery::run() -> sdbusplus::async::task<>
+     }
+ }
+ 
+-void SPDMDiscovery::remove(const sdbusplus::object_path& path)
++void SPDMDiscovery::remove(const sdbusplus::message::object_path& path)
+ {
+     std::erase_if(responderInfos,
+                   [&path](const auto& r) { return r.path == path; });
+diff --git a/requester/spdm_discovery.hpp b/requester/spdm_discovery.hpp
+index 9c8f765..eead1ed 100644
+--- a/requester/spdm_discovery.hpp
++++ b/requester/spdm_discovery.hpp
+@@ -28,8 +28,9 @@ enum class TransportType
+ 
+ struct MctpResponderInfo
+ {
+-    uint8_t eid;      ///< Endpoint ID
+-    std::string uuid; ///< Device UUID
++    uint32_t networkId; ///< MCTP network ID
++    uint8_t eid;        ///< Endpoint ID
++    std::string uuid;   ///< Device UUID
+ };
+ 
+ struct TcpResponderInfo
+@@ -45,7 +46,7 @@ struct TcpResponderInfo
+  */
+ struct ResponderInfo
+ {
+-    sdbusplus::object_path path;
++    sdbusplus::message::object_path path;
+     std::variant<MctpResponderInfo, TcpResponderInfo> info;
+     TransportType transport;
+ };
+@@ -122,7 +123,7 @@ class SPDMDiscovery
+      * Remove a discovered device by object path.
+      * @param The D-Bus object path of the device to remove.
+      */
+-    void remove(const sdbusplus::object_path&);
++    void remove(const sdbusplus::message::object_path&);
+ 
+     /**
+      * Return all discovered devices.
+diff --git a/requester/spdm_requester.cpp b/requester/spdm_requester.cpp
+new file mode 100644
+index 0000000..b7b4f5c
+--- /dev/null
++++ b/requester/spdm_requester.cpp
+@@ -0,0 +1,847 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright OpenBMC Authors
++
++#include "spdm_requester.hpp"
++
++#include <libspdm/industry_standard/spdm.h>
++#include <libspdm/library/spdm_common_lib.h>
++#include <libspdm/library/spdm_crypt_lib.h>
++#include <libspdm/library/spdm_requester_lib.h>
++#include <libspdm/library/spdm_transport_mctp_lib.h>
++#include <phosphor-logging/lg2.hpp>
++
++#include <algorithm>
++#include <array>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#ifndef SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE
++#define SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE 1
++#endif
++
++#if SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE < 1
++#error SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE must be at least 1
++#endif
++
++#ifndef SPDM_REQUESTER_MIN_SPDM_VERSION
++#define SPDM_REQUESTER_MIN_SPDM_VERSION SPDM_MESSAGE_VERSION_12
++#endif
++
++#ifndef SPDM_REQUESTER_MAX_SPDM_VERSION
++#define SPDM_REQUESTER_MAX_SPDM_VERSION SPDM_MESSAGE_VERSION_13
++#endif
++
++#if defined(SPDM_MESSAGE_VERSION_14)
++#    define SPDM_REQUESTER_LIBSPDM_MAX_SPDM_VERSION SPDM_MESSAGE_VERSION_14
++#else
++#    define SPDM_REQUESTER_LIBSPDM_MAX_SPDM_VERSION SPDM_MESSAGE_VERSION_13
++#endif
++
++#if SPDM_REQUESTER_MIN_SPDM_VERSION < SPDM_MESSAGE_VERSION_10
++#error SPDM_REQUESTER_MIN_SPDM_VERSION is below the libspdm minimum version
++#endif
++
++#if SPDM_REQUESTER_MAX_SPDM_VERSION > SPDM_REQUESTER_LIBSPDM_MAX_SPDM_VERSION
++#error SPDM_REQUESTER_MAX_SPDM_VERSION is above this libspdm version
++#endif
++
++#if SPDM_REQUESTER_MIN_SPDM_VERSION > SPDM_REQUESTER_MAX_SPDM_VERSION
++#error SPDM_REQUESTER_MIN_SPDM_VERSION is above SPDM_REQUESTER_MAX_SPDM_VERSION
++#endif
++
++namespace spdm
++{
++PHOSPHOR_LOG2_USING;
++
++namespace
++{
++constexpr uint32_t spdmMaxMessageSize = 0x1200;
++constexpr uint32_t spdmSenderBufferSize =
++    0x1100 + LIBSPDM_MCTP_TRANSPORT_HEADER_SIZE +
++    LIBSPDM_MCTP_TRANSPORT_TAIL_SIZE;
++constexpr uint32_t spdmReceiverBufferSize =
++    spdmMaxMessageSize + LIBSPDM_MCTP_TRANSPORT_HEADER_SIZE +
++    LIBSPDM_MCTP_TRANSPORT_TAIL_SIZE;
++/* Keep certificate responses small for the FVP UART-backed MCTP path. */
++constexpr uint32_t spdmCertificateBlockLength = 32;
++
++struct RequesterAlgorithmSet
++{
++    std::array<uint32_t, SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE>
++        measurementHash;
++    std::array<uint32_t, SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE> baseAsym;
++    std::array<uint32_t, SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE> baseHash;
++    std::array<uint16_t, SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE> dhe;
++    std::array<uint16_t, SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE> aead;
++    std::array<uint16_t, SPDM_REQUESTER_MAX_ALGORITHMS_PER_TYPE> keySchedule;
++};
++
++constexpr RequesterAlgorithmSet requesterAlgorithms = {
++    .measurementHash = {
++        SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_256},
++    .baseAsym = {
++        SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P256},
++    .baseHash = {SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_256},
++    .dhe = {SPDM_ALGORITHMS_DHE_NAMED_GROUP_SECP_256_R1},
++    .aead = {SPDM_ALGORITHMS_AEAD_CIPHER_SUITE_AES_128_GCM},
++    .keySchedule = {SPDM_ALGORITHMS_KEY_SCHEDULE_SPDM},
++};
++
++/**
++ * @brief Collapse configured algorithm choices into a libspdm bit mask.
++ */
++template <typename T, size_t count>
++constexpr T algorithmMask(const std::array<T, count>& algorithms)
++{
++    T mask = 0;
++
++    for (const auto algorithm : algorithms)
++    {
++        mask |= algorithm;
++    }
++
++    return mask;
++}
++
++/**
++ * @brief Append a supported SPDM version when it is in the configured range.
++ */
++template <size_t count>
++void appendVersion(std::array<spdm_version_number_t, count>& versions,
++                   size_t& versionCount, uint8_t version)
++{
++    if (version < SPDM_REQUESTER_MIN_SPDM_VERSION ||
++        version > SPDM_REQUESTER_MAX_SPDM_VERSION)
++    {
++        return;
++    }
++
++    versions[versionCount++] =
++        version << SPDM_VERSION_NUMBER_SHIFT_BIT;
++}
++
++/**
++ * @brief Validate a certificate slot ID supported by SPDM certificate slots.
++ */
++void validateSlotId(uint8_t slotId)
++{
++    if (slotId >= SPDM_MAX_SLOT_COUNT)
++    {
++        throw std::invalid_argument("SPDM slot ID must be between 0 and 7");
++    }
++}
++
++/**
++ * @brief Read one little-endian 16-bit field from an SPDM payload.
++ */
++uint16_t readLe16(std::span<const uint8_t> data, size_t offset)
++{
++    if (offset + 2 > data.size())
++    {
++        throw std::runtime_error("Truncated SPDM payload");
++    }
++
++    return static_cast<uint16_t>(data[offset] | (data[offset + 1] << 8));
++}
++
++} // namespace
++
++/**
++ * @brief Create an exception for an SPDM ERROR response.
++ */
++SPDMResponseError::SPDMResponseError(SPDMResponseErrorInfo info,
++                                     const std::string& message) :
++    std::runtime_error(message), errorInfo(std::move(info))
++{}
++
++/**
++ * @brief Return the SPDM ERROR response details.
++ */
++const SPDMResponseErrorInfo& SPDMResponseError::info() const
++{
++    return errorInfo;
++}
++
++/**
++ * @brief Initialize one requester context for the discovered MCTP responder.
++ */
++SPDMRequester::SPDMRequester(const MctpResponderInfo& responder) :
++    transport(responder.networkId, responder.eid),
++    spdmContext(libspdm_get_context_size()),
++    senderBuffer(spdmSenderBufferSize), receiverBuffer(spdmReceiverBufferSize)
++{
++    initializeContext();
++}
++
++/**
++ * @brief Deinitialize the libspdm context.
++ */
++SPDMRequester::~SPDMRequester()
++{
++    if (!spdmContext.empty())
++    {
++        libspdm_deinit_context(context());
++    }
++}
++
++/**
++ * @brief Return the C libspdm context pointer.
++ */
++void* SPDMRequester::context()
++{
++    return spdmContext.data();
++}
++
++/**
++ * @brief Return the latest SPDM ERROR response reported by libspdm.
++ */
++const SPDMResponseErrorInfo& SPDMRequester::getLastResponseError() const
++{
++    return responseError;
++}
++
++/**
++ * @brief Return active session state tracked by the requester.
++ */
++SPDMSessionInfo SPDMRequester::getSessionInfo() const
++{
++    return {sessionEstablished, sessionId, sessionSlotId};
++}
++
++/**
++ * @brief Return negotiated responder data from the libspdm context.
++ */
++SPDMNegotiatedInfo SPDMRequester::getNegotiatedInfo()
++{
++    SPDMNegotiatedInfo info = {};
++    libspdm_data_parameter_t parameter = {};
++    parameter.location = LIBSPDM_DATA_LOCATION_CONNECTION;
++
++    auto getData = [&](libspdm_data_type_t type, auto& value,
++                       std::string_view operation) {
++        size_t valueSize = sizeof(value);
++        checkStatus(libspdm_get_data(context(), type, &parameter, &value,
++                                     &valueSize),
++                    operation);
++    };
++
++    getData(LIBSPDM_DATA_SPDM_VERSION, info.version,
++            "libspdm_get_data SPDM_VERSION");
++    getData(LIBSPDM_DATA_CAPABILITY_FLAGS, info.capabilities,
++            "libspdm_get_data CAPABILITY_FLAGS");
++    getData(LIBSPDM_DATA_BASE_HASH_ALGO, info.baseHashAlgo,
++            "libspdm_get_data BASE_HASH_ALGO");
++    getData(LIBSPDM_DATA_MEASUREMENT_HASH_ALGO, info.measurementHashAlgo,
++            "libspdm_get_data MEASUREMENT_HASH_ALGO");
++    getData(LIBSPDM_DATA_BASE_ASYM_ALGO, info.baseAsymAlgo,
++            "libspdm_get_data BASE_ASYM_ALGO");
++
++    return info;
++}
++
++/**
++ * @brief Return the certificate slot mask reported by GET_DIGESTS.
++ */
++uint8_t SPDMRequester::getSlotMask() const
++{
++    return certificateSlotMask;
++}
++
++/**
++ * @brief Return the cached responder certificate chain for a slot.
++ */
++const std::vector<uint8_t>& SPDMRequester::getCertificateChain(uint8_t slotId)
++{
++    validateSlotId(slotId);
++    if (!certificateFetched[slotId])
++    {
++        getResponderCertificate(slotId);
++    }
++
++    return certificateChains[slotId];
++}
++
++/**
++ * @brief Return the cached responder certificate digest for a slot.
++ */
++const std::vector<uint8_t>& SPDMRequester::getCertificateDigest(uint8_t slotId)
++{
++    validateSlotId(slotId);
++    getResponderDigests();
++    if ((certificateSlotMask & (1u << slotId)) == 0)
++    {
++        throw std::runtime_error(
++            "SPDM responder did not advertise requested slot");
++    }
++
++    return certificateDigests[slotId];
++}
++
++/**
++ * @brief Clear the cached SPDM ERROR response state.
++ */
++void SPDMRequester::clearResponseError()
++{
++    responseError = {};
++}
++
++/**
++ * @brief Forget requester-side state for a session that can no longer be
++ * trusted.
++ */
++void SPDMRequester::clearSessionState()
++{
++    sessionId = 0;
++    sessionSlotId = 0;
++    sessionEstablished = false;
++}
++
++/**
++ * @brief Convert a libspdm failure into an exception.
++ */
++void SPDMRequester::checkStatus(libspdm_return_t status,
++                                std::string_view operation)
++{
++    if (!LIBSPDM_STATUS_IS_ERROR(status))
++    {
++        return;
++    }
++
++    if ((status == LIBSPDM_STATUS_SEND_FAIL) ||
++        (status == LIBSPDM_STATUS_RECEIVE_FAIL))
++    {
++        /* Transport loss can desynchronize secured-message sequence state. */
++        clearSessionState();
++
++        std::string message = std::string(operation) +
++                              " failed due to transport error";
++        if (!lastTransportError.empty())
++        {
++            message += ": " + lastTransportError;
++        }
++        throw SPDMTransportError(message);
++    }
++
++    libspdm_error_struct_t lastSpdmError = {};
++    libspdm_get_last_spdm_error_struct(context(), &lastSpdmError);
++    if (lastSpdmError.error_code != 0)
++    {
++        responseError = {true, std::string(operation),
++                         lastSpdmError.session_id,
++                         lastSpdmError.error_code};
++        throw SPDMResponseError(
++            responseError, std::string(operation) +
++                               " failed with SPDM ERROR response");
++    }
++
++    throw std::runtime_error(std::string(operation) + " failed: " +
++                             std::to_string(status));
++}
++
++/**
++ * @brief Set a libspdm context datum and throw on failure.
++ */
++void SPDMRequester::setData(libspdm_data_type_t type, const void* data,
++                            size_t dataSize)
++{
++    libspdm_data_parameter_t parameter = {};
++    parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
++
++    // libspdm 3.7 does not declare its read-only input buffer const.
++    checkStatus(libspdm_set_data(context(), type, &parameter,
++                                 const_cast<void*>(data), dataSize),
++                "libspdm_set_data");
++}
++
++/**
++ * @brief Initialize libspdm context callbacks and local capabilities.
++ */
++void SPDMRequester::initializeContext()
++{
++    checkStatus(libspdm_init_context(context()), "libspdm_init_context");
++
++    libspdm_register_device_io_func(context(), sendMessage, receiveMessage);
++
++    libspdm_register_transport_layer_func(
++        context(), spdmMaxMessageSize,
++        LIBSPDM_MCTP_TRANSPORT_HEADER_SIZE, LIBSPDM_MCTP_TRANSPORT_TAIL_SIZE,
++        libspdm_transport_mctp_encode_message,
++        libspdm_transport_mctp_decode_message);
++
++    libspdm_register_device_buffer_func(
++        context(), spdmSenderBufferSize, spdmReceiverBufferSize,
++        acquireSenderBuffer, releaseSenderBuffer, acquireReceiverBuffer,
++        releaseReceiverBuffer);
++
++    scratchBuffer.resize(libspdm_get_sizeof_required_scratch_buffer(context()));
++    libspdm_set_scratch_buffer(context(), scratchBuffer.data(),
++                               scratchBuffer.size());
++
++    SPDMRequester* self = this;
++    setData(LIBSPDM_DATA_APP_CONTEXT_DATA, &self, sizeof(self));
++
++    setSupportedVersions();
++    setRequesterData();
++}
++
++/**
++ * @brief Set SPDM protocol versions supported by this requester.
++ */
++void SPDMRequester::setSupportedVersions()
++{
++    std::array<spdm_version_number_t, SPDM_MAX_VERSION_COUNT> versions = {};
++    size_t versionCount = 0;
++
++    appendVersion(versions, versionCount, SPDM_MESSAGE_VERSION_10);
++    appendVersion(versions, versionCount, SPDM_MESSAGE_VERSION_11);
++    appendVersion(versions, versionCount, SPDM_MESSAGE_VERSION_12);
++    appendVersion(versions, versionCount, SPDM_MESSAGE_VERSION_13);
++#ifdef SPDM_MESSAGE_VERSION_14
++    appendVersion(versions, versionCount, SPDM_MESSAGE_VERSION_14);
++#endif
++
++    setData(LIBSPDM_DATA_SPDM_VERSION, versions.data(),
++            sizeof(versions[0]) * versionCount);
++}
++
++/**
++ * @brief Set requester capabilities and algorithms before negotiation.
++ */
++void SPDMRequester::setRequesterData()
++{
++    uint8_t data8 = 0;
++    setData(LIBSPDM_DATA_CAPABILITY_CT_EXPONENT, &data8,
++            sizeof(data8));
++
++    uint32_t data32 = SPDM_GET_CAPABILITIES_REQUEST_FLAGS_CERT_CAP |
++                      SPDM_GET_CAPABILITIES_REQUEST_FLAGS_CHAL_CAP |
++                      SPDM_GET_CAPABILITIES_REQUEST_FLAGS_ENCRYPT_CAP |
++                      SPDM_GET_CAPABILITIES_REQUEST_FLAGS_MAC_CAP |
++                      SPDM_GET_CAPABILITIES_REQUEST_FLAGS_KEY_EX_CAP;
++    setData(LIBSPDM_DATA_CAPABILITY_FLAGS, &data32,
++            sizeof(data32));
++
++    data8 = SPDM_MEASUREMENT_SPECIFICATION_DMTF;
++    setData(LIBSPDM_DATA_MEASUREMENT_SPEC, &data8, sizeof(data8));
++
++    data32 = algorithmMask(requesterAlgorithms.measurementHash);
++    setData(LIBSPDM_DATA_MEASUREMENT_HASH_ALGO, &data32,
++            sizeof(data32));
++
++    data32 = algorithmMask(requesterAlgorithms.baseAsym);
++    setData(LIBSPDM_DATA_BASE_ASYM_ALGO, &data32, sizeof(data32));
++
++    data32 = algorithmMask(requesterAlgorithms.baseHash);
++    setData(LIBSPDM_DATA_BASE_HASH_ALGO, &data32, sizeof(data32));
++
++    uint16_t data16 = algorithmMask(requesterAlgorithms.dhe);
++    setData(LIBSPDM_DATA_DHE_NAME_GROUP, &data16, sizeof(data16));
++
++    data16 = algorithmMask(requesterAlgorithms.aead);
++    setData(LIBSPDM_DATA_AEAD_CIPHER_SUITE, &data16,
++            sizeof(data16));
++
++    data16 = algorithmMask(requesterAlgorithms.keySchedule);
++    setData(LIBSPDM_DATA_KEY_SCHEDULE, &data16, sizeof(data16));
++
++    data8 = SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_1;
++    setData(LIBSPDM_DATA_OTHER_PARAMS_SUPPORT, &data8,
++            sizeof(data8));
++}
++
++/**
++ * @brief Reset the SPDM connection and create a secure session.
++ */
++uint32_t SPDMRequester::createSession(uint8_t slotId)
++{
++    validateSlotId(slotId);
++
++    clearResponseError();
++    lastTransportError.clear();
++
++    if (sessionEstablished)
++    {
++        closeSession();
++    }
++
++    /* Reset requester-side state before GET_VERSION resets the responder. */
++    libspdm_deinit_context(context());
++    certificateFetched.fill(false);
++    certificateDigestsFetched = false;
++    certificateSlotMask = 0;
++    for (auto& certChain : certificateChains)
++    {
++        certChain.clear();
++    }
++    for (auto& digest : certificateDigests)
++    {
++        digest.clear();
++    }
++    initializeContext();
++
++    checkStatus(libspdm_init_connection(context(), false),
++                "libspdm_init_connection");
++
++    /* Pull the selected slot before authenticating session traffic. */
++    getResponderCertificate(slotId);
++
++    uint8_t heartbeatPeriod = 0;
++    std::array<uint8_t, LIBSPDM_MAX_HASH_SIZE> measurementHash = {};
++
++    /* Session policy is independent of the certificate slot selection. */
++    constexpr uint8_t sessionPolicy = 0;
++    checkStatus(libspdm_start_session(
++                    context(), false, nullptr, 0,
++                    SPDM_KEY_EXCHANGE_REQUEST_NO_MEASUREMENT_SUMMARY_HASH,
++                    slotId, sessionPolicy, &sessionId, &heartbeatPeriod,
++                    measurementHash.data()),
++                "libspdm_start_session");
++
++    sessionSlotId = slotId;
++    sessionEstablished = true;
++    return sessionId;
++}
++
++/**
++ * @brief Fetch and cache responder certificate digests for all slots.
++ */
++void SPDMRequester::getResponderDigests()
++{
++    if (certificateDigestsFetched)
++    {
++        return;
++    }
++
++    uint8_t slotMask = 0;
++    std::array<uint8_t, LIBSPDM_MAX_HASH_SIZE * SPDM_MAX_SLOT_COUNT> digests = {};
++    checkStatus(libspdm_get_digest(context(), nullptr, &slotMask,
++                                   digests.data()),
++                "libspdm_get_digest");
++
++    certificateSlotMask = slotMask;
++
++    const auto negotiatedInfo = getNegotiatedInfo();
++    const size_t digestSize = libspdm_get_hash_size(negotiatedInfo.baseHashAlgo);
++    if (digestSize == 0 || digestSize > LIBSPDM_MAX_HASH_SIZE)
++    {
++        throw std::runtime_error("Unsupported SPDM base hash algorithm");
++    }
++
++    size_t digestIndex = 0;
++    for (uint8_t index = 0; index < SPDM_MAX_SLOT_COUNT; ++index)
++    {
++        if ((slotMask & (1u << index)) == 0)
++        {
++            certificateDigests[index].clear();
++            continue;
++        }
++
++        const auto digestOffset = digestIndex * digestSize;
++        certificateDigests[index].assign(digests.begin() + digestOffset,
++                                         digests.begin() + digestOffset +
++                                             digestSize);
++        ++digestIndex;
++    }
++
++    /* GET_DIGESTS describes every slot for the negotiated connection. */
++    certificateDigestsFetched = true;
++}
++
++/**
++ * @brief Fetch and cache the responder certificate chain for a slot.
++ */
++void SPDMRequester::getResponderCertificate(uint8_t slotId)
++{
++    getResponderDigests();
++
++    if ((certificateSlotMask & (1u << slotId)) == 0)
++    {
++        throw std::runtime_error(
++            "SPDM responder did not advertise requested slot");
++    }
++
++    std::vector<uint8_t> certChain(LIBSPDM_MAX_CERT_CHAIN_SIZE);
++    size_t certChainSize = certChain.size();
++    checkStatus(libspdm_get_certificate_choose_length_ex(
++                    context(), nullptr, slotId, spdmCertificateBlockLength,
++                    &certChainSize, certChain.data(), nullptr, nullptr),
++                "libspdm_get_certificate_choose_length_ex");
++
++    certChain.resize(certChainSize);
++    certificateChains[slotId] = std::move(certChain);
++    certificateFetched[slotId] = true;
++}
++
++/**
++ * @brief Close the current secure SPDM session.
++ */
++void SPDMRequester::closeSession()
++{
++    if (!sessionEstablished)
++    {
++        return;
++    }
++
++    clearResponseError();
++    lastTransportError.clear();
++
++    const auto status = libspdm_stop_session(
++        context(), sessionId,
++        SPDM_END_SESSION_REQUEST_ATTRIBUTES_PRESERVE_NEGOTIATED_STATE_CLEAR);
++
++    /* A rejected or lost END_SESSION must not leave a stale local session. */
++    clearSessionState();
++    checkStatus(status, "libspdm_stop_session");
++}
++
++/**
++ * @brief Decode a measurement record into DMTF measurement blocks.
++ */
++std::vector<SPDMMeasurementBlock> SPDMRequester::parseMeasurementRecord(
++    std::span<const uint8_t> measurementRecord)
++{
++    constexpr size_t commonHeaderSize = 4;
++    constexpr size_t dmtfHeaderSize = 3;
++
++    std::vector<SPDMMeasurementBlock> blocks;
++    size_t offset = 0;
++    while (offset < measurementRecord.size())
++    {
++        if (offset + commonHeaderSize > measurementRecord.size())
++        {
++            throw std::runtime_error("Truncated SPDM measurement header");
++        }
++
++        const uint8_t index = measurementRecord[offset];
++        const uint8_t specification = measurementRecord[offset + 1];
++        const uint16_t measurementSize = readLe16(measurementRecord, offset + 2);
++        const size_t measurementOffset = offset + commonHeaderSize;
++        if (measurementOffset + measurementSize > measurementRecord.size())
++        {
++            throw std::runtime_error("Truncated SPDM measurement block");
++        }
++
++        if ((specification & SPDM_MEASUREMENT_SPECIFICATION_DMTF) == 0)
++        {
++            throw std::runtime_error("Unsupported SPDM measurement format");
++        }
++
++        if (measurementSize < dmtfHeaderSize)
++        {
++            throw std::runtime_error("Truncated SPDM DMTF measurement block");
++        }
++
++        const uint8_t type = measurementRecord[measurementOffset] &
++                             SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_MASK;
++        const uint16_t valueSize = readLe16(measurementRecord,
++                                            measurementOffset + 1);
++        const size_t valueOffset = measurementOffset + dmtfHeaderSize;
++        if (valueOffset + valueSize > measurementOffset + measurementSize)
++        {
++            throw std::runtime_error("Truncated SPDM DMTF measurement value");
++        }
++
++        SPDMMeasurementBlock block = {};
++        block.index = index;
++        block.specification = specification;
++        block.type = type;
++        block.value.assign(measurementRecord.begin() + valueOffset,
++                           measurementRecord.begin() + valueOffset + valueSize);
++        blocks.push_back(std::move(block));
++
++        offset = measurementOffset + measurementSize;
++    }
++
++    return blocks;
++}
++
++/**
++ * @brief Request signed measurements through the current secure session.
++ */
++SPDMMeasurementResult SPDMRequester::getSignedMeasurements(
++    std::span<const size_t> indices, std::span<const uint8_t> nonce,
++    uint8_t slotId)
++{
++    validateSlotId(slotId);
++
++    clearResponseError();
++    lastTransportError.clear();
++
++    if (!sessionEstablished)
++    {
++        throw std::runtime_error("SPDM secure session is not established");
++    }
++
++    if (nonce.size() != 32)
++    {
++        throw std::invalid_argument("SPDM nonce must be 32 bytes");
++    }
++
++    uint8_t measurementOperation =
++        SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_ALL_MEASUREMENTS;
++    if (!indices.empty())
++    {
++        if (indices.size() != 1 || indices.front() == 0 ||
++            indices.front() >
++                SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_ALL_MEASUREMENTS)
++        {
++            throw std::invalid_argument(
++                "Only one SPDM measurement index or all measurements is supported");
++        }
++        measurementOperation = static_cast<uint8_t>(indices.front());
++    }
++
++    SPDMMeasurementResult result;
++    result.measurementRecord.resize(LIBSPDM_MAX_MEASUREMENT_RECORD_SIZE);
++    uint32_t measurementRecordLength = result.measurementRecord.size();
++    uint8_t contentChanged = 0;
++    uint8_t numberOfBlocks = 0;
++    std::array<uint8_t, 32> requesterNonce = {};
++    std::array<uint8_t, 32> responderNonce = {};
++    std::array<uint8_t, SPDM_MAX_OPAQUE_DATA_SIZE> opaqueData = {};
++    size_t opaqueDataSize = opaqueData.size();
++
++    std::ranges::copy(nonce, requesterNonce.begin());
++
++    if ((slotId != sessionSlotId) || !certificateFetched[slotId])
++    {
++        getResponderCertificate(slotId);
++    }
++
++    checkStatus(libspdm_get_measurement_ex(
++                    context(), &sessionId,
++                    SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE,
++                    measurementOperation, slotId, &contentChanged,
++                    &numberOfBlocks, &measurementRecordLength,
++                    result.measurementRecord.data(), requesterNonce.data(),
++                    requesterNonce.data(), responderNonce.data(),
++                    opaqueData.data(), &opaqueDataSize),
++                "libspdm_get_measurement_ex");
++
++    result.measurementRecord.resize(measurementRecordLength);
++    result.responderNonce.assign(responderNonce.begin(), responderNonce.end());
++    result.opaqueData.assign(opaqueData.begin(),
++                             opaqueData.begin() + opaqueDataSize);
++    result.blocks = parseMeasurementRecord(result.measurementRecord);
++    result.signatureSlot = slotId;
++    result.contentChanged = contentChanged;
++    result.numberOfBlocks = numberOfBlocks;
++    return result;
++}
++
++/**
++ * @brief Return the owning C++ object from a libspdm callback context.
++ */
++SPDMRequester& SPDMRequester::fromContext(void* spdmContext)
++{
++    SPDMRequester* self = nullptr;
++    size_t selfSize = sizeof(self);
++    libspdm_data_parameter_t parameter = {};
++    parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
++
++    const auto status = libspdm_get_data(
++        spdmContext, LIBSPDM_DATA_APP_CONTEXT_DATA, &parameter, &self,
++        &selfSize);
++    if (LIBSPDM_STATUS_IS_ERROR(status))
++    {
++        throw std::runtime_error("libspdm_get_data failed: " +
++                                 std::to_string(status));
++    }
++
++    if (self == nullptr)
++    {
++        throw std::runtime_error("SPDM requester context is missing");
++    }
++
++    return *self;
++}
++
++/**
++ * @brief libspdm callback to send an encoded transport message.
++ */
++uint32_t SPDMRequester::sendMessage(void* spdmContext, size_t messageSize,
++                                    const void* message, uint64_t timeout)
++{
++    SPDMRequester* self = nullptr;
++    try
++    {
++        self = &fromContext(spdmContext);
++        self->transport.send(message, messageSize, timeout);
++        return LIBSPDM_STATUS_SUCCESS;
++    }
++    catch (const std::exception& e)
++    {
++        error("SPDM transport send failed: {ERROR}", "ERROR", e.what());
++        if (self != nullptr)
++        {
++            self->lastTransportError = e.what();
++        }
++        return LIBSPDM_STATUS_SEND_FAIL;
++    }
++}
++
++/**
++ * @brief libspdm callback to receive an encoded transport message.
++ */
++uint32_t SPDMRequester::receiveMessage(void* spdmContext, size_t* messageSize,
++                                       void** message, uint64_t timeout)
++{
++    SPDMRequester* self = nullptr;
++    try
++    {
++        self = &fromContext(spdmContext);
++        const auto received =
++            self->transport.receive(self->receiverBuffer.data(),
++                                    self->receiverBuffer.size(), timeout);
++        *messageSize = received;
++        *message = self->receiverBuffer.data();
++        return LIBSPDM_STATUS_SUCCESS;
++    }
++    catch (const std::exception& e)
++    {
++        error("SPDM transport receive failed: {ERROR}", "ERROR", e.what());
++        if (self != nullptr)
++        {
++            self->lastTransportError = e.what();
++        }
++        return LIBSPDM_STATUS_RECEIVE_FAIL;
++    }
++}
++
++/**
++ * @brief libspdm callback to acquire the sender buffer.
++ */
++uint32_t SPDMRequester::acquireSenderBuffer(void* spdmContext,
++                                            void** msgBufPtr)
++{
++    *msgBufPtr = fromContext(spdmContext).senderBuffer.data();
++    return LIBSPDM_STATUS_SUCCESS;
++}
++
++/**
++ * @brief libspdm callback to release the sender buffer.
++ */
++void SPDMRequester::releaseSenderBuffer(void* /*spdmContext*/,
++                                        const void* /*msgBufPtr*/)
++{}
++
++/**
++ * @brief libspdm callback to acquire the receiver buffer.
++ */
++uint32_t SPDMRequester::acquireReceiverBuffer(void* spdmContext,
++                                              void** msgBufPtr)
++{
++    *msgBufPtr = fromContext(spdmContext).receiverBuffer.data();
++    return LIBSPDM_STATUS_SUCCESS;
++}
++
++/**
++ * @brief libspdm callback to release the receiver buffer.
++ */
++void SPDMRequester::releaseReceiverBuffer(void* /*spdmContext*/,
++                                          const void* /*msgBufPtr*/)
++{}
++
++} // namespace spdm
+diff --git a/requester/spdm_requester.hpp b/requester/spdm_requester.hpp
+new file mode 100644
+index 0000000..fbc6138
+--- /dev/null
++++ b/requester/spdm_requester.hpp
+@@ -0,0 +1,258 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright OpenBMC Authors
++
++#pragma once
++
++#include "mctp_spdm_transport.hpp"
++#include "spdm_discovery.hpp"
++
++#include <libspdm/library/spdm_common_lib.h>
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace spdm
++{
++
++struct SPDMMeasurementBlock
++{
++    uint8_t index = 0;
++    uint8_t specification = 0;
++    uint8_t type = 0;
++    std::vector<uint8_t> value;
++};
++
++struct SPDMMeasurementResult
++{
++    std::vector<uint8_t> measurementRecord;
++    std::vector<uint8_t> responderNonce;
++    std::vector<uint8_t> opaqueData;
++    std::vector<SPDMMeasurementBlock> blocks;
++    uint8_t signatureSlot = 0;
++    uint8_t contentChanged = 0;
++    uint8_t numberOfBlocks = 0;
++};
++
++struct SPDMResponseErrorInfo
++{
++    bool valid = false;
++    std::string operation;
++    uint32_t sessionId = 0;
++    uint8_t errorCode = 0;
++};
++
++struct SPDMSessionInfo
++{
++    bool established = false;
++    uint32_t sessionId = 0;
++    uint8_t slotId = 0;
++};
++
++struct SPDMNegotiatedInfo
++{
++    uint16_t version = 0;
++    uint32_t capabilities = 0;
++    uint32_t baseHashAlgo = 0;
++    uint32_t measurementHashAlgo = 0;
++    uint32_t baseAsymAlgo = 0;
++};
++
++class SPDMResponseError : public std::runtime_error
++{
++  public:
++    SPDMResponseError(SPDMResponseErrorInfo info, const std::string& message);
++
++    const SPDMResponseErrorInfo& info() const;
++
++  private:
++    SPDMResponseErrorInfo errorInfo;
++};
++
++class SPDMTransportError : public std::runtime_error
++{
++  public:
++    using std::runtime_error::runtime_error;
++};
++
++/**
++ * @brief libspdm requester state for one MCTP SPDM responder.
++ */
++class SPDMRequester
++{
++  public:
++    explicit SPDMRequester(const MctpResponderInfo& responder);
++    ~SPDMRequester();
++
++    SPDMRequester(const SPDMRequester&) = delete;
++    SPDMRequester& operator=(const SPDMRequester&) = delete;
++    SPDMRequester(SPDMRequester&&) = delete;
++    SPDMRequester& operator=(SPDMRequester&&) = delete;
++
++    /**
++     * @brief Reset the SPDM connection and create a secure session.
++     */
++    uint32_t createSession(uint8_t slotId);
++
++    /**
++     * @brief Close the current secure SPDM session.
++     */
++    void closeSession();
++
++    /**
++     * @brief Request signed measurements through the current secure session.
++     */
++    SPDMMeasurementResult getSignedMeasurements(std::span<const size_t> indices,
++                                                std::span<const uint8_t> nonce,
++                                                uint8_t slotId);
++
++    /**
++     * @brief Return the latest SPDM ERROR response reported by libspdm.
++     */
++    const SPDMResponseErrorInfo& getLastResponseError() const;
++
++    /**
++     * @brief Return active session state tracked by the requester.
++     */
++    SPDMSessionInfo getSessionInfo() const;
++
++    /**
++     * @brief Return negotiated responder data from the libspdm context.
++     */
++    SPDMNegotiatedInfo getNegotiatedInfo();
++
++    /**
++     * @brief Return the certificate slot mask reported by GET_DIGESTS.
++     */
++    uint8_t getSlotMask() const;
++
++    /**
++     * @brief Return the cached responder certificate chain for a slot.
++     */
++    const std::vector<uint8_t>& getCertificateChain(uint8_t slotId);
++
++    /**
++     * @brief Return the cached responder certificate digest for a slot.
++     */
++    const std::vector<uint8_t>& getCertificateDigest(uint8_t slotId);
++
++  private:
++    /**
++     * @brief Clear the cached SPDM ERROR response state.
++     */
++    void clearResponseError();
++
++    /**
++     * @brief Forget requester-side state for a session that can no longer be
++     * trusted.
++     */
++    void clearSessionState();
++
++    /**
++     * @brief Convert a libspdm failure into an exception.
++     */
++    void checkStatus(libspdm_return_t status, std::string_view operation);
++
++    /**
++     * @brief Set a libspdm context datum and throw on failure.
++     */
++    void setData(libspdm_data_type_t type, const void* data, size_t dataSize);
++
++    /**
++     * @brief Initialize libspdm context callbacks and local capabilities.
++     */
++    void initializeContext();
++
++    /**
++     * @brief Set SPDM protocol versions supported by this requester.
++     */
++    void setSupportedVersions();
++
++    /**
++     * @brief Set requester capabilities and algorithms before negotiation.
++     */
++    void setRequesterData();
++
++    /**
++     * @brief Fetch and cache responder certificate digests for all slots.
++     */
++    void getResponderDigests();
++
++    /**
++     * @brief Fetch and cache the responder certificate chain for a slot.
++     */
++    void getResponderCertificate(uint8_t slotId);
++
++    /**
++     * @brief Decode a measurement record into DMTF measurement blocks.
++     */
++    static std::vector<SPDMMeasurementBlock> parseMeasurementRecord(
++        std::span<const uint8_t> measurementRecord);
++
++    /**
++     * @brief Return the C libspdm context pointer.
++     */
++    void* context();
++
++    /**
++     * @brief Return the owning C++ object from a libspdm callback context.
++     */
++    static SPDMRequester& fromContext(void* spdmContext);
++
++    /**
++     * @brief libspdm callback to send an encoded transport message.
++     */
++    static uint32_t sendMessage(void* spdmContext, size_t messageSize,
++                                const void* message, uint64_t timeout);
++
++    /**
++     * @brief libspdm callback to receive an encoded transport message.
++     */
++    static uint32_t receiveMessage(void* spdmContext, size_t* messageSize,
++                                   void** message, uint64_t timeout);
++
++    /**
++     * @brief libspdm callback to acquire the sender buffer.
++     */
++    static uint32_t acquireSenderBuffer(void* spdmContext, void** msgBufPtr);
++
++    /**
++     * @brief libspdm callback to release the sender buffer.
++     */
++    static void releaseSenderBuffer(void* spdmContext,
++                                    const void* msgBufPtr);
++
++    /**
++     * @brief libspdm callback to acquire the receiver buffer.
++     */
++    static uint32_t acquireReceiverBuffer(void* spdmContext, void** msgBufPtr);
++
++    /**
++     * @brief libspdm callback to release the receiver buffer.
++     */
++    static void releaseReceiverBuffer(void* spdmContext,
++                                      const void* msgBufPtr);
++
++    MCTPSPDMTransport transport;
++    std::vector<uint8_t> spdmContext;
++    std::vector<uint8_t> scratchBuffer;
++    std::vector<uint8_t> senderBuffer;
++    std::vector<uint8_t> receiverBuffer;
++    std::array<bool, 8> certificateFetched = {};
++    bool certificateDigestsFetched = false;
++    uint8_t certificateSlotMask = 0;
++    std::array<std::vector<uint8_t>, 8> certificateChains;
++    std::array<std::vector<uint8_t>, 8> certificateDigests;
++    SPDMResponseErrorInfo responseError;
++    std::string lastTransportError;
++    uint32_t sessionId = 0;
++    uint8_t sessionSlotId = 0;
++    bool sessionEstablished = false;
++};
++
++} // namespace spdm
+diff --git a/requester/spdmd.cpp b/requester/spdmd.cpp
+index e998337..26d8c3d 100644
+--- a/requester/spdmd.cpp
++++ b/requester/spdmd.cpp
+@@ -5,12 +5,14 @@
+ 
+ #include "mctp_transport_discovery.hpp"
+ #include "spdm_discovery.hpp"
+-#include "tcp_transport_discovery.hpp"
++#include "dbus_responder.hpp"
+ 
+ #include <sdbusplus/async.hpp>
+ #include <sdbusplus/server/manager.hpp>
+ 
+ #include <cstdint>
++#include <memory>
++#include <vector>
+ 
+ int main()
+ {
+@@ -23,20 +25,29 @@ int main()
+     sdbusplus::server::manager_t objManager(ctx, objManagerPath);
+ 
+     SPDMDiscovery discovery{};
++    std::vector<std::unique_ptr<DBusResponder>> responders;
+ 
+     // Start MCTP discovery
+     MCTPTransportDiscovery mctp{ctx};
+     discovery.discover(mctp);
+ 
+-    // Start TCP discovery
+-    TCPTransportDiscovery tcp{ctx};
+-    discovery.discover(tcp);
+-
+     // Run the initial discovery and then claim the bus name.
+     ctx.spawn([&]() -> sdbusplus::async::task<> {
+         // Perform discovery
+         co_await discovery.run();
+ 
++        // Give each discovered MCTP endpoint its own requester context and
++        // persistent D-Bus object before the daemon claims its bus name.
++        for (const auto& responder : discovery.devices())
++        {
++            if (responder.transport != TransportType::MCTP)
++            {
++                continue;
++            }
++            responders.emplace_back(
++                std::make_unique<DBusResponder>(ctx, responder));
++        }
++
+         // Request D-Bus name after initial discovery.
+         ctx.request_name(dbusServiceName);
+     }());
+diff --git a/requester/utils/mapper.cpp b/requester/utils/mapper.cpp
+index a254012..b830fd1 100644
+--- a/requester/utils/mapper.cpp
++++ b/requester/utils/mapper.cpp
+@@ -6,12 +6,9 @@
+ #include <phosphor-logging/lg2.hpp>
+ #include <xyz/openbmc_project/ObjectMapper/client.hpp>
+ 
+-#include <expected>
+-
+ namespace spdm::mapper
+ {
+ PHOSPHOR_LOG2_USING;
+-using namespace std::string_literals;
+ 
+ namespace instances
+ {
+@@ -20,30 +17,11 @@ auto by_interface(sdbusplus::async::context& ctx, std::string interface)
+ {
+     using Mapper = sdbusplus::client::xyz::openbmc_project::ObjectMapper<>;
+ 
+-    auto objects = co_await [&ctx, interface]()
+-        -> sdbusplus::async::task<Mapper::get_sub_tree_t::return_type> {
+-        try
+-        {
+-            co_return co_await Mapper(ctx)
+-                .service(Mapper::default_service)
+-                .path(Mapper::instance_path)
+-                .get_sub_tree("/", 0, std::vector<std::string>{interface});
+-        }
+-        catch (const sdbusplus::internal_exception_t& e)
+-        {
+-            info("mapper::get_sub_tree failure: {ERROR}", "ERROR", e);
+-
+-            // TODO: once sdbusplus has the ability to differentiate
+-            //       ServiceUnknown we should catch and abort on that one
+-            //       instead of checking a string. Mapper being gone is a
+-            //       critical issue.
+-            if (e.name() == "org.freedesktop.DBus.Error.ServiceUnknown"s)
+-            {
+-                std::terminate();
+-            }
+-            co_return {};
+-        }
+-    }();
++    auto objects =
++        co_await Mapper(ctx)
++            .service(Mapper::default_service)
++            .path(Mapper::instance_path)
++            .get_sub_tree("/", 0, std::vector<std::string>{interface});
+ 
+     instances_t results{};
+     for (const auto& [path, services] : objects)
+diff --git a/requester/utils/mapper.hpp b/requester/utils/mapper.hpp
+index c2b63e7..c1b0c86 100644
+--- a/requester/utils/mapper.hpp
++++ b/requester/utils/mapper.hpp
+@@ -24,7 +24,7 @@ namespace instances
+ 
+ /** Instances by path and hosting service. */
+ using instances_t =
+-    std::vector<std::tuple<sdbusplus::object_path, std::string>>;
++    std::vector<std::tuple<sdbusplus::message::object_path, std::string>>;
+ 
+ /** Get instances by interface-type.
+  *
+diff --git a/tests/test_spdm_discovery.cpp b/tests/test_spdm_discovery.cpp
+index 25b208c..1d183e6 100644
+--- a/tests/test_spdm_discovery.cpp
++++ b/tests/test_spdm_discovery.cpp
+@@ -46,8 +46,8 @@ static ResponderInfo makeResponder(int id)
+         "/xyz/openbmc_project/mctp/endpoint/" + std::to_string(id);
+     std::string uuid = "test-uuid-" + std::to_string(id);
+     uint8_t eid = static_cast<uint8_t>(id * 0x10);
+-    return ResponderInfo{sdbusplus::object_path(path),
+-                         MctpResponderInfo{eid, uuid}, TransportType::MCTP};
++    return ResponderInfo{sdbusplus::message::object_path(path),
++                         MctpResponderInfo{0, eid, uuid}, TransportType::MCTP};
+ }
+ 
+ // Helper: run a coroutine inside a temporary async context.
+-- 
+2.54.0
