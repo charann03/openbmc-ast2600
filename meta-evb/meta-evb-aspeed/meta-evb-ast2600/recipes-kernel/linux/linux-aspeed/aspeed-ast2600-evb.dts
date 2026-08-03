@@ -345,7 +345,7 @@
 				reg = <2>;
 				#address-cells = <1>;
 				#size-cells = <0>;
-				sensor@48 {
+				temp-sensor@48 {
 					compatible = "ti,tmp102";
 					reg = <0x48>;
 				};

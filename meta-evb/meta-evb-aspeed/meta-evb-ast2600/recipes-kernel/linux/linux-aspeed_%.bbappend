@@ -5,6 +5,7 @@ SRC_URI:append = " \
                    file://mctp.scc \
                    file://i3c.scc \
                    file://lstp.scc \
+                   file://i2c.scc \
                  "
 
 do_patch:append() {

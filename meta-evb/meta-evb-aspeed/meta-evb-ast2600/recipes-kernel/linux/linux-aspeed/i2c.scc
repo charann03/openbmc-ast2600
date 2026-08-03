@@ -1,0 +1,3 @@
+define KFEATURE_DESCRIPTION "Enable I2C Related Devices"
+
+kconf non-hardware i2c.cfg
