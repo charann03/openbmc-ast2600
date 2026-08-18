@@ -1,0 +1,42 @@
+From fd542d908d91c26823826a77ff605a4c2e4bbbe1 Mon Sep 17 00:00:00 2001
+From: Daniil Egranov <daniil.egranov@arm.com>
+Date: Sun, 16 Aug 2026 22:15:03 -0500
+Subject: [PATCH] mctp: serial: Reset receive state after frame errors
+
+The receive parser discards a rejected frame until it reaches the next
+frame delimiter. It then returns to the idle state without clearing the
+rejected frame position, length, or FCS values.
+
+Stale values can make the following frame enter the error state again
+and prevent the serial binding from recovering. Clear all frame-specific
+receive state at the delimiter so parsing resumes with the next frame.
+
+Upstream-Status: Pending
+
+Signed-off-by: Daniil Egranov <daniil.egranov@arm.com>
+---
+ drivers/net/mctp/mctp-serial.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/mctp/mctp-serial.c b/drivers/net/mctp/mctp-serial.c
+index e63720e..5146028 100644
+--- a/drivers/net/mctp/mctp-serial.c
++++ b/drivers/net/mctp/mctp-serial.c
+@@ -381,8 +381,14 @@ static void mctp_serial_push(struct mctp_serial *dev, u8 c)
+ 		break;
+ 
+ 	case STATE_ERR:
+-		if (c == BYTE_FRAME)
++		if (c == BYTE_FRAME) {
++			/* Discard state from the rejected frame. */
++			dev->rxlen = 0;
++			dev->rxpos = 0;
++			dev->rxfcs = FCS_INIT;
++			dev->rxfcs_rcvd = 0;
+ 			dev->rxstate = STATE_IDLE;
++		}
+ 		break;
+ 
+ 	default:
+-- 
+2.54.0
