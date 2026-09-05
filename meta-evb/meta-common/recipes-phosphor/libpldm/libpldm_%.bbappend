@@ -1,5 +1,5 @@
 PACKAGECONFIG = "abi-development"
 FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 
-SRC_URI += "file://0001-transport-af-mctp-Fix-TID-lookup-with-MCTP_NET_ANY.patch"
+SRCREV = "26c6bd0981f4ebd6a6a632e23c57bf6eb6f699fe"
 
