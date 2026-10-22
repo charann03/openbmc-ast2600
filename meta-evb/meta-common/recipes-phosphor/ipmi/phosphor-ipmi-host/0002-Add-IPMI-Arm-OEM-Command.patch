@@ -1,4 +1,4 @@
-From 14d8f9926a47e9b2cc262351eef06e2b2b49454d Mon Sep 17 00:00:00 2001
+From b63f5e9f36ff826a0469412c5987d9f76da8d4c3 Mon Sep 17 00:00:00 2001
 From: John Chung <john.chung@arm.com>
 Date: Thu, 13 Mar 2025 17:18:18 -0500
 Subject: [PATCH] Add IPMI Arm OEM Command
@@ -16,20 +16,35 @@ Upstream-Status: Pending
 Signed-off-by: John Chung <john.chung@arm.com>
 Change-Id: Ibe94b7498e9613a1e8241007bcd38a7d2f589187
 ---
- armoemhandler.cpp           | 116 ++++++++++++++++++++++++++++++++++++
  include/ipmid/api-types.hpp |   6 ++
- meson.build                 |   1 +
- 3 files changed, 123 insertions(+)
- create mode 100644 armoemhandler.cpp
+ oem/arm/armoemhandler.cpp   | 114 ++++++++++++++++++++++++++++++++++++
+ oem/arm/meson.build         |   3 +-
+ 3 files changed, 122 insertions(+), 1 deletion(-)
+ create mode 100644 oem/arm/armoemhandler.cpp
 
-diff --git a/armoemhandler.cpp b/armoemhandler.cpp
-new file mode 100644
-index 0000000..51cab00
---- /dev/null
-+++ b/armoemhandler.cpp
-@@ -0,0 +1,116 @@
-+#include "redfishhandler.hpp"
+diff --git a/include/ipmid/api-types.hpp b/include/ipmid/api-types.hpp
+index 7f8a157..59f957d 100644
+--- a/include/ipmid/api-types.hpp
++++ b/include/ipmid/api-types.hpp
+@@ -85,6 +85,12 @@ using Cmd = uint8_t;
+ // ipmi function return the status code
+ using Cc = uint8_t;
+ 
++namespace arm
++{
++constexpr Cmd cmdGetRedfishUuid = 0x1;
++constexpr Cmd cmdGetRedfishPortNumber = 0x2;
++} // namespace arm
 +
+ // IPMI 2.0 and DCMI 1.5 standard commands, namespaced by NetFn
+ // OEM and non-standard commands should be defined where they are used
+ namespace app
+diff --git a/oem/arm/armoemhandler.cpp b/oem/arm/armoemhandler.cpp
+new file mode 100644
+index 0000000..64292d1
+--- /dev/null
++++ b/oem/arm/armoemhandler.cpp
+@@ -0,0 +1,114 @@
 +#include <ipmid/api.hpp>
 +#include <ipmid/types.hpp>
 +#include <ipmid/utils.hpp>
@@ -144,32 +159,19 @@ index 0000000..51cab00
 +                    ipmi::arm::cmdGetRedfishUuid, ipmi::Privilege::User,
 +                    ipmi::ipmiGetRedfishServiceUuid);
 +}
-diff --git a/include/ipmid/api-types.hpp b/include/ipmid/api-types.hpp
-index f4c657f..43e0a84 100644
---- a/include/ipmid/api-types.hpp
-+++ b/include/ipmid/api-types.hpp
-@@ -85,6 +85,12 @@ using Cmd = uint8_t;
- // ipmi function return the status code
- using Cc = uint8_t;
+diff --git a/oem/arm/meson.build b/oem/arm/meson.build
+index d7abe6a..bcdae0d 100644
+--- a/oem/arm/meson.build
++++ b/oem/arm/meson.build
+@@ -1,9 +1,10 @@
+ # arm OEM library build
  
-+namespace arm
-+{
-+constexpr Cmd cmdGetRedfishUuid = 0x1;
-+constexpr Cmd cmdGetRedfishPortNumber = 0x2;
-+} // namespace arm
-+
- // IPMI 2.0 and DCMI 1.5 standard commands, namespaced by NetFn
- // OEM and non-standard commands should be defined where they are used
- namespace app
-diff --git a/meson.build b/meson.build
-index b91bec2..f76b1bd 100644
---- a/meson.build
-+++ b/meson.build
-@@ -300,6 +300,7 @@ libipmi20_src = [
-     'sensordatahandler.cpp',
-     'user_channel/channelcommands.cpp',
-     'redfishhandler.cpp',
-+    'armoemhandler.cpp',
-     generated_src,
-     transportoem_src,
-     storage_cmds_src,
+-arm_oem_src = ['apphandler.cpp']
++arm_oem_src = ['apphandler.cpp', 'armoemhandler.cpp']
+ 
+ arm_oem_deps = [
+     ipmid_dep,
++    nlohmann_json_dep
+ ]
+ 
+ arm_ipmi_oem = library(

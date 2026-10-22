@@ -14,6 +14,7 @@ SYSTEMD_SERVICE:${PN} += "${@bb.utils.contains('PACKAGECONFIG', 'transport-lstp'
                                                'lstpbridge.service', \
                                                '', d)}"
 
+OBMC_ORG_IPMI_OEM_PROVIDERS = "arm"
 SRC_URI += " \
     file://0001-Support-Redfish-Host-Interface-commands.patch \
     file://0002-Add-IPMI-Arm-OEM-Command.patch \

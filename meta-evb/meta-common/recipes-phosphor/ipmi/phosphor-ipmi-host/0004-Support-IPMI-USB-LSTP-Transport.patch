@@ -1,4 +1,4 @@
-From a4123eea45eb2d32896bc3234344625967da40b0 Mon Sep 17 00:00:00 2001
+From b302637b5eb28360a61c92d8d99b45a444bb48d9 Mon Sep 17 00:00:00 2001
 From: John Chung <john.chung@arm.com>
 Date: Tue, 5 May 2026 17:26:41 -0500
 Subject: [PATCH] Support IPMI USB LSTP Transport
@@ -26,7 +26,7 @@ Signed-off-by: John Chung <john.chung@arm.com>
  create mode 100644 transport/lstpbridge/org.openbmc.HostIpmi.conf
 
 diff --git a/meson.options b/meson.options
-index 3fea316..4c08d81 100644
+index 4c4e6fd..d067ff0 100644
 --- a/meson.options
 +++ b/meson.options
 @@ -257,7 +257,7 @@ option(
@@ -61,7 +61,7 @@ index 0000000..f7f3aeb
 +RequiredBy=
 diff --git a/transport/lstpbridge/lstpbridged.cpp b/transport/lstpbridge/lstpbridged.cpp
 new file mode 100644
-index 0000000..7d06227
+index 0000000..1279357
 --- /dev/null
 +++ b/transport/lstpbridge/lstpbridged.cpp
 @@ -0,0 +1,428 @@

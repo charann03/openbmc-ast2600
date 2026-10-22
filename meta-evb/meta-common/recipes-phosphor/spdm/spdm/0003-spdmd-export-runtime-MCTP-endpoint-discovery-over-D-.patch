@@ -1,4 +1,4 @@
-From 32639fd1027ad260c0735acf416796a2b4a5e03e Mon Sep 17 00:00:00 2001
+From e1534da5f506be8363996bc925a4cb503acf7668 Mon Sep 17 00:00:00 2001
 From: John Chung <john.chung@arm.com>
 Date: Wed, 12 Aug 2026 16:24:16 -0500
 Subject: [PATCH] spdmd: export runtime MCTP endpoint discovery over D-Bus
@@ -35,7 +35,7 @@ Signed-off-by: John Chung <john.chung@arm.com>
  7 files changed, 341 insertions(+), 36 deletions(-)
 
 diff --git a/requester/dbus_responder.cpp b/requester/dbus_responder.cpp
-index 0862bef..c40fa21 100644
+index 5c720a4..d15f61a 100644
 --- a/requester/dbus_responder.cpp
 +++ b/requester/dbus_responder.cpp
 @@ -459,6 +459,33 @@ DBusResponder::DBusResponder(sdbusplus::async::context& ctx,
@@ -73,7 +73,7 @@ index 0862bef..c40fa21 100644
   * @brief Convert the nonce method argument from hex to bytes.
   */
 diff --git a/requester/dbus_responder.hpp b/requester/dbus_responder.hpp
-index d1f3768..8079b80 100644
+index d649159..12bf144 100644
 --- a/requester/dbus_responder.hpp
 +++ b/requester/dbus_responder.hpp
 @@ -69,6 +69,17 @@ class DBusResponder : public DBusResponderInterfaces
@@ -95,7 +95,7 @@ index d1f3768..8079b80 100644
    private:
      static constexpr auto controlInterfaceName =
 diff --git a/requester/mctp_transport_discovery.cpp b/requester/mctp_transport_discovery.cpp
-index 5a87a15..b520b57 100644
+index 5a87a15..cf2d58d 100644
 --- a/requester/mctp_transport_discovery.cpp
 +++ b/requester/mctp_transport_discovery.cpp
 @@ -6,10 +6,14 @@
@@ -122,7 +122,7 @@ index 5a87a15..b520b57 100644
 +{}
 +
 +auto MCTPTransportDiscovery::addResponder(
-+    SPDMDiscovery& discovery, const sdbusplus::message::object_path& path,
++    SPDMDiscovery& discovery, const sdbusplus::object_path& path,
 +    uint32_t networkId, uint8_t eid, std::string&& uuid,
 +    const std::vector<uint8_t>& supportedTypes) -> bool
 +{
@@ -213,7 +213,7 @@ index 5a87a15..b520b57 100644
 +            std::pair<std::string, InterfaceProperties::mapped_type>>;
 +
 +        auto [path, interfaces] =
-+            msg.unpack<sdbusplus::message::object_path, InterfaceMap>();
++            msg.unpack<sdbusplus::object_path, InterfaceMap>();
 +
 +        // Read EID / SupportedMessageTypes / UUID from the signal payload to
 +        // avoid an extra Get/GetAll round-trip.
@@ -295,7 +295,7 @@ index 5a87a15..b520b57 100644
 -            MctpResponderInfo{endpointProps.network_id, endpointProps.eid,
 -                              uuidProps.uuid},
 -            TransportType::MCTP});
-+        auto [path, interfaces] = msg.unpack<sdbusplus::message::object_path,
++        auto [path, interfaces] = msg.unpack<sdbusplus::object_path,
 +                                             std::vector<std::string>>();
 +
 +        processInterfaceRemoved(discovery, path, interfaces);
@@ -304,7 +304,7 @@ index 5a87a15..b520b57 100644
  
 -    debug("MCTP transport discovery completed");
 +void MCTPTransportDiscovery::processInterfaceRemoved(
-+    SPDMDiscovery& discovery, const sdbusplus::message::object_path& path,
++    SPDMDiscovery& discovery, const sdbusplus::object_path& path,
 +    const std::vector<std::string>& interfaces)
 +{
 +    if (!std::ranges::contains(interfaces, MctpEndpoint::interface))
@@ -318,7 +318,7 @@ index 5a87a15..b520b57 100644
  
  } // namespace spdm
 diff --git a/requester/mctp_transport_discovery.hpp b/requester/mctp_transport_discovery.hpp
-index 58cbf3b..839b575 100644
+index 58cbf3b..44067a6 100644
 --- a/requester/mctp_transport_discovery.hpp
 +++ b/requester/mctp_transport_discovery.hpp
 @@ -6,20 +6,37 @@
@@ -382,14 +382,14 @@ index 58cbf3b..839b575 100644
 +     * @return true if added; false if skipped (logs the skip).
 +     */
 +    auto addResponder(SPDMDiscovery& discovery,
-+                      const sdbusplus::message::object_path& path,
++                      const sdbusplus::object_path& path,
 +                      uint32_t networkId, uint8_t eid, std::string&& uuid,
 +                      const std::vector<uint8_t>& supportedTypes) -> bool;
 +
 +    /// Remove the endpoint from discovery when MctpEndpoint interface is in the
 +    /// removed list.
 +    void processInterfaceRemoved(SPDMDiscovery& discovery,
-+                                 const sdbusplus::message::object_path& path,
++                                 const sdbusplus::object_path& path,
 +                                 const std::vector<std::string>& interfaces);
 +
 +    /// Joins discovery() with the monitors so the matchers are armed before
@@ -417,12 +417,12 @@ index 58cbf3b..839b575 100644
  
  } // namespace spdm
 diff --git a/requester/spdm_discovery.cpp b/requester/spdm_discovery.cpp
-index 7e12f6f..459a2db 100644
+index d1a8150..74ac915 100644
 --- a/requester/spdm_discovery.cpp
 +++ b/requester/spdm_discovery.cpp
 @@ -35,8 +35,17 @@ auto SPDMDiscovery::run() -> sdbusplus::async::task<>
  
- void SPDMDiscovery::remove(const sdbusplus::message::object_path& path)
+ void SPDMDiscovery::remove(const sdbusplus::object_path& path)
  {
 -    std::erase_if(responderInfos,
 -                  [&path](const auto& r) { return r.path == path; });
@@ -441,7 +441,7 @@ index 7e12f6f..459a2db 100644
  
  } // namespace spdm
 diff --git a/requester/spdm_discovery.hpp b/requester/spdm_discovery.hpp
-index eead1ed..b50352f 100644
+index 275477e..8640b93 100644
 --- a/requester/spdm_discovery.hpp
 +++ b/requester/spdm_discovery.hpp
 @@ -7,6 +7,7 @@
@@ -458,7 +458,7 @@ index eead1ed..b50352f 100644
    public:
 +    using ResponderAddedHandler = std::function<void(const ResponderInfo&)>;
 +    using ResponderRemovedHandler =
-+        std::function<void(const sdbusplus::message::object_path&)>;
++        std::function<void(const sdbusplus::object_path&)>;
 +
      /**
       * Construct a new SPDM Discovery object
@@ -505,7 +505,7 @@ index eead1ed..b50352f 100644
  
  } // namespace spdm
 diff --git a/requester/spdmd.cpp b/requester/spdmd.cpp
-index 26d8c3d..4e2a5a1 100644
+index 26d8c3d..4f7f3b0 100644
 --- a/requester/spdmd.cpp
 +++ b/requester/spdmd.cpp
 @@ -12,7 +12,8 @@
@@ -547,7 +547,7 @@ index 26d8c3d..4e2a5a1 100644
 +    });
 +
 +    discovery.onResponderRemoved(
-+        [&](const sdbusplus::message::object_path& path) {
++        [&](const sdbusplus::object_path& path) {
 +            responders.erase(path.str);
 +        });
  

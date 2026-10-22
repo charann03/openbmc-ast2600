@@ -1,0 +1,251 @@
+From 85efd5af0868fa3df43da6b7cc88e96471dd7e4c Mon Sep 17 00:00:00 2001
+From: John Chung <john.chung@arm.com>
+Date: Tue, 20 Oct 2026 14:26:17 -0500
+Subject: [PATCH] Revert "Dump.Entry.FaultLog: remove unused interface"
+
+This reverts commit 95a449328a8ab67a64b913df37cf8d2627ad3fd5.
+
+Upstream-Status: Pending
+---
+ .../Common/FaultLogType/meson.build           | 40 +++++++++++++++++++
+ gen/xyz/openbmc_project/Common/meson.build    | 25 ++++++++++++
+ .../Dump/Entry/FaultLog/meson.build           | 40 +++++++++++++++++++
+ .../openbmc_project/Dump/Entry/meson.build    | 25 ++++++++++++
+ .../Common/FaultLogType.interface.yaml        | 16 ++++++++
+ .../Dump/Entry/FaultLog.interface.yaml        | 25 ++++++++++++
+ 6 files changed, 171 insertions(+)
+ create mode 100644 gen/xyz/openbmc_project/Common/FaultLogType/meson.build
+ create mode 100644 gen/xyz/openbmc_project/Dump/Entry/FaultLog/meson.build
+ create mode 100644 yaml/xyz/openbmc_project/Common/FaultLogType.interface.yaml
+ create mode 100644 yaml/xyz/openbmc_project/Dump/Entry/FaultLog.interface.yaml
+
+diff --git a/gen/xyz/openbmc_project/Common/FaultLogType/meson.build b/gen/xyz/openbmc_project/Common/FaultLogType/meson.build
+new file mode 100644
+index 00000000..487a07a0
+--- /dev/null
++++ b/gen/xyz/openbmc_project/Common/FaultLogType/meson.build
+@@ -0,0 +1,40 @@
++# Generated file; do not modify.
++
++sdbusplus_current_path = 'xyz/openbmc_project/Common/FaultLogType'
++
++generated_sources += custom_target(
++    'xyz/openbmc_project/Common/FaultLogType__cpp'.underscorify(),
++    input: [
++        '../../../../../yaml/xyz/openbmc_project/Common/FaultLogType.interface.yaml',
++    ],
++    output: [
++        'common.hpp',
++        'server.hpp',
++        'server.cpp',
++        'aserver.hpp',
++        'client.hpp',
++    ],
++    depend_files: sdbusplusplus_depfiles,
++    command: [
++        sdbuspp_gen_meson_prog,
++        '--command',
++        'cpp',
++        '--output',
++        meson.current_build_dir(),
++        '--tool',
++        sdbusplusplus_prog,
++        '--directory',
++        meson.current_source_dir() / '../../../../../yaml',
++        'xyz/openbmc_project/Common/FaultLogType',
++    ],
++    install: should_generate_cpp,
++    install_dir: [
++        get_option('includedir') / sdbusplus_current_path,
++        get_option('includedir') / sdbusplus_current_path,
++        false,
++        get_option('includedir') / sdbusplus_current_path,
++        get_option('includedir') / sdbusplus_current_path,
++    ],
++    build_by_default: should_generate_cpp,
++)
++
+diff --git a/gen/xyz/openbmc_project/Common/meson.build b/gen/xyz/openbmc_project/Common/meson.build
+index a98fe1aa..435da527 100644
+--- a/gen/xyz/openbmc_project/Common/meson.build
++++ b/gen/xyz/openbmc_project/Common/meson.build
+@@ -2,6 +2,7 @@
+ subdir('Callout')
+ subdir('Device')
+ subdir('FactoryReset')
++subdir('FaultLogType')
+ subdir('File')
+ subdir('FilePath')
+ subdir('OriginatedBy')
+@@ -146,6 +147,30 @@ generated_registry += custom_target(
+     build_by_default: should_generate_registry,
+ )
+ 
++generated_markdown += custom_target(
++    'xyz/openbmc_project/Common/FaultLogType__markdown'.underscorify(),
++    input: [
++        '../../../../yaml/xyz/openbmc_project/Common/FaultLogType.interface.yaml',
++    ],
++    output: ['FaultLogType.md'],
++    depend_files: sdbusplusplus_depfiles,
++    command: [
++        sdbuspp_gen_meson_prog,
++        '--command',
++        'markdown',
++        '--output',
++        meson.current_build_dir(),
++        '--tool',
++        sdbusplusplus_prog,
++        '--directory',
++        meson.current_source_dir() / '../../../../yaml',
++        'xyz/openbmc_project/Common/FaultLogType',
++    ],
++    install: should_generate_markdown,
++    install_dir: [inst_markdown_dir / sdbusplus_current_path],
++    build_by_default: should_generate_markdown,
++)
++
+ generated_markdown += custom_target(
+     'xyz/openbmc_project/Common/File__markdown'.underscorify(),
+     input: [
+diff --git a/gen/xyz/openbmc_project/Dump/Entry/FaultLog/meson.build b/gen/xyz/openbmc_project/Dump/Entry/FaultLog/meson.build
+new file mode 100644
+index 00000000..fe0f0ac7
+--- /dev/null
++++ b/gen/xyz/openbmc_project/Dump/Entry/FaultLog/meson.build
+@@ -0,0 +1,40 @@
++# Generated file; do not modify.
++
++sdbusplus_current_path = 'xyz/openbmc_project/Dump/Entry/FaultLog'
++
++generated_sources += custom_target(
++    'xyz/openbmc_project/Dump/Entry/FaultLog__cpp'.underscorify(),
++    input: [
++        '../../../../../../yaml/xyz/openbmc_project/Dump/Entry/FaultLog.interface.yaml',
++    ],
++    output: [
++        'common.hpp',
++        'server.hpp',
++        'server.cpp',
++        'aserver.hpp',
++        'client.hpp',
++    ],
++    depend_files: sdbusplusplus_depfiles,
++    command: [
++        sdbuspp_gen_meson_prog,
++        '--command',
++        'cpp',
++        '--output',
++        meson.current_build_dir(),
++        '--tool',
++        sdbusplusplus_prog,
++        '--directory',
++        meson.current_source_dir() / '../../../../../../yaml',
++        'xyz/openbmc_project/Dump/Entry/FaultLog',
++    ],
++    install: should_generate_cpp,
++    install_dir: [
++        get_option('includedir') / sdbusplus_current_path,
++        get_option('includedir') / sdbusplus_current_path,
++        false,
++        get_option('includedir') / sdbusplus_current_path,
++        get_option('includedir') / sdbusplus_current_path,
++    ],
++    build_by_default: should_generate_cpp,
++)
++
+diff --git a/gen/xyz/openbmc_project/Dump/Entry/meson.build b/gen/xyz/openbmc_project/Dump/Entry/meson.build
+index 3cecb9ac..6d502469 100644
+--- a/gen/xyz/openbmc_project/Dump/Entry/meson.build
++++ b/gen/xyz/openbmc_project/Dump/Entry/meson.build
+@@ -1,5 +1,6 @@
+ # Generated file; do not modify.
+ subdir('BMC')
++subdir('FaultLog')
+ subdir('System')
+ 
+ sdbusplus_current_path = 'xyz/openbmc_project/Dump/Entry'
+@@ -64,6 +65,30 @@ generated_markdown += custom_target(
+     build_by_default: should_generate_markdown,
+ )
+ 
++generated_markdown += custom_target(
++    'xyz/openbmc_project/Dump/Entry/FaultLog__markdown'.underscorify(),
++    input: [
++        '../../../../../yaml/xyz/openbmc_project/Dump/Entry/FaultLog.interface.yaml',
++    ],
++    output: ['FaultLog.md'],
++    depend_files: sdbusplusplus_depfiles,
++    command: [
++        sdbuspp_gen_meson_prog,
++        '--command',
++        'markdown',
++        '--output',
++        meson.current_build_dir(),
++        '--tool',
++        sdbusplusplus_prog,
++        '--directory',
++        meson.current_source_dir() / '../../../../../yaml',
++        'xyz/openbmc_project/Dump/Entry/FaultLog',
++    ],
++    install: should_generate_markdown,
++    install_dir: [inst_markdown_dir / sdbusplus_current_path],
++    build_by_default: should_generate_markdown,
++)
++
+ generated_markdown += custom_target(
+     'xyz/openbmc_project/Dump/Entry/System__markdown'.underscorify(),
+     input: [
+diff --git a/yaml/xyz/openbmc_project/Common/FaultLogType.interface.yaml b/yaml/xyz/openbmc_project/Common/FaultLogType.interface.yaml
+new file mode 100644
+index 00000000..4d620f68
+--- /dev/null
++++ b/yaml/xyz/openbmc_project/Common/FaultLogType.interface.yaml
+@@ -0,0 +1,16 @@
++description: >
++    This is used to define enumerations for FaultLog dump data types.
++
++enumerations:
++    - name: FaultLogTypes
++      description: >
++          Type of fault data logged.
++      values:
++          - name: CPER
++            description: >
++                UEFI Common Platform Error Record.
++          - name: Crashdump
++            description: >
++                Collection of processor and chipset register values typically
++                gathered for debugging purposes at the time of a crash (or
++                sometimes on-demand).
+diff --git a/yaml/xyz/openbmc_project/Dump/Entry/FaultLog.interface.yaml b/yaml/xyz/openbmc_project/Dump/Entry/FaultLog.interface.yaml
+new file mode 100644
+index 00000000..daf19d92
+--- /dev/null
++++ b/yaml/xyz/openbmc_project/Dump/Entry/FaultLog.interface.yaml
+@@ -0,0 +1,25 @@
++description: >
++    Implement this to add FaultLog dump management.
++
++properties:
++    - name: Type
++      type: enum[xyz.openbmc_project.Common.FaultLogType.FaultLogTypes]
++      description: >
++          Type of fault data in the log indicated by PrimaryLogId.
++      flags:
++          - const
++    - name: AdditionalTypeName
++      type: string
++      description: >
++          Additional string to further identify the Type (e.g. it can indicate
++          the OEM format of a Crashdump)
++      flags:
++          - const
++    - name: PrimaryLogId
++      type: string
++      description: >
++          This is intended to be a unique identifier, depending on Type, to
++          reference the primary fault data log but is not intended otherwise to
++          be programmatically interpreted (e.g. string parsing)
++      flags:
++          - const

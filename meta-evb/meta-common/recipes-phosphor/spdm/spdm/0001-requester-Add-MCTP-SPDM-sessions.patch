@@ -1,7 +1,7 @@
-From 4833c1fa7c315e1b314d085120ee781940ebccac Mon Sep 17 00:00:00 2001
+From 473c8c753ff8cbacee4a1978792b6cf13447dd51 Mon Sep 17 00:00:00 2001
 From: Daniil Egranov <daniil.egranov@arm.com>
 Date: Fri, 12 Jun 2026 18:53:19 -0500
-Subject: [PATCH 1/2] requester: Add MCTP SPDM sessions
+Subject: [PATCH] requester: Add MCTP SPDM sessions
 
 Add an MCTP-backed libspdm requester for discovered SPDM responders.
 
@@ -43,15 +43,14 @@ Change-Id: I718d6bb099a29109527423a0fdffc584738a1adc
  requester/mctp_spdm_transport.cpp      |  303 ++++++
  requester/mctp_spdm_transport.hpp      |   54 ++
  requester/mctp_transport_discovery.cpp |    9 +-
- requester/spdm_discovery.cpp           |    4 +-
- requester/spdm_discovery.hpp           |    9 +-
+ requester/spdm_discovery.cpp           |    2 +-
+ requester/spdm_discovery.hpp           |    5 +-
  requester/spdm_requester.cpp           |  847 +++++++++++++++++
  requester/spdm_requester.hpp           |  258 ++++++
  requester/spdmd.cpp                    |   21 +-
  requester/utils/mapper.cpp             |   32 +-
- requester/utils/mapper.hpp             |    2 +-
- tests/test_spdm_discovery.cpp          |    4 +-
- 14 files changed, 2998 insertions(+), 46 deletions(-)
+ tests/test_spdm_discovery.cpp          |    2 +-
+ 13 files changed, 2993 insertions(+), 41 deletions(-)
  create mode 100644 requester/dbus_responder.cpp
  create mode 100644 requester/dbus_responder.hpp
  create mode 100644 requester/mctp_spdm_transport.cpp
@@ -127,7 +126,7 @@ index b361395..b1a344e 100644
  )
 diff --git a/requester/dbus_responder.cpp b/requester/dbus_responder.cpp
 new file mode 100644
-index 0000000..d52333c
+index 0000000..2ae9f80
 --- /dev/null
 +++ b/requester/dbus_responder.cpp
 @@ -0,0 +1,1185 @@
@@ -554,7 +553,7 @@ index 0000000..d52333c
 +/**
 + * @brief Build the attestation object path for a discovered responder.
 + */
-+sdbusplus::message::object_path DBusResponder::makeObjectPath(
++sdbusplus::object_path DBusResponder::makeObjectPath(
 +    const ResponderInfo& responder)
 +{
 +    const auto& mctp = getMctpInfo(responder);
@@ -562,7 +561,7 @@ index 0000000..d52333c
 +    std::ostringstream path;
 +    path << objManagerPath << "/mctp/" << mctp.networkId << '/'
 +         << static_cast<unsigned>(mctp.eid);
-+    return sdbusplus::message::object_path(path.str());
++    return sdbusplus::object_path(path.str());
 +}
 +
 +/**
@@ -1318,7 +1317,7 @@ index 0000000..d52333c
 +} // namespace spdm
 diff --git a/requester/dbus_responder.hpp b/requester/dbus_responder.hpp
 new file mode 100644
-index 0000000..ccc9f87
+index 0000000..484ef18
 --- /dev/null
 +++ b/requester/dbus_responder.hpp
 @@ -0,0 +1,286 @@
@@ -1404,7 +1403,7 @@ index 0000000..ccc9f87
 +    /**
 +     * @brief Build the attestation object path for a discovered responder.
 +     */
-+    static sdbusplus::message::object_path
++    static sdbusplus::object_path
 +        makeObjectPath(const ResponderInfo& responder);
 +
 +    /**
@@ -1598,7 +1597,7 @@ index 0000000..ccc9f87
 +    static const sdbusplus::vtable_t responseErrorVtable[];
 +    static const sdbusplus::vtable_t responderDataVtable[];
 +
-+    sdbusplus::message::object_path objectPath;
++    sdbusplus::object_path objectPath;
 +    SPDMRequester requester;
 +    sdbusplus::server::interface_t controlInterface;
 +    sdbusplus::server::interface_t responseErrorInterface;
@@ -2000,7 +1999,7 @@ index e2bb8b6..5a87a15 100644
      }
  
 diff --git a/requester/spdm_discovery.cpp b/requester/spdm_discovery.cpp
-index c68c78a..7e12f6f 100644
+index c68c78a..d1a8150 100644
 --- a/requester/spdm_discovery.cpp
 +++ b/requester/spdm_discovery.cpp
 @@ -24,7 +24,7 @@ auto SPDMDiscovery::run() -> sdbusplus::async::task<>
@@ -2012,17 +2011,8 @@ index c68c78a..7e12f6f 100644
          }
      }
      else
-@@ -33,7 +33,7 @@ auto SPDMDiscovery::run() -> sdbusplus::async::task<>
-     }
- }
- 
--void SPDMDiscovery::remove(const sdbusplus::object_path& path)
-+void SPDMDiscovery::remove(const sdbusplus::message::object_path& path)
- {
-     std::erase_if(responderInfos,
-                   [&path](const auto& r) { return r.path == path; });
 diff --git a/requester/spdm_discovery.hpp b/requester/spdm_discovery.hpp
-index 9c8f765..eead1ed 100644
+index 9c8f765..275477e 100644
 --- a/requester/spdm_discovery.hpp
 +++ b/requester/spdm_discovery.hpp
 @@ -28,8 +28,9 @@ enum class TransportType
@@ -2037,24 +2027,6 @@ index 9c8f765..eead1ed 100644
  };
  
  struct TcpResponderInfo
-@@ -45,7 +46,7 @@ struct TcpResponderInfo
-  */
- struct ResponderInfo
- {
--    sdbusplus::object_path path;
-+    sdbusplus::message::object_path path;
-     std::variant<MctpResponderInfo, TcpResponderInfo> info;
-     TransportType transport;
- };
-@@ -122,7 +123,7 @@ class SPDMDiscovery
-      * Remove a discovered device by object path.
-      * @param The D-Bus object path of the device to remove.
-      */
--    void remove(const sdbusplus::object_path&);
-+    void remove(const sdbusplus::message::object_path&);
- 
-     /**
-      * Return all discovered devices.
 diff --git a/requester/spdm_requester.cpp b/requester/spdm_requester.cpp
 new file mode 100644
 index 0000000..b7b4f5c
@@ -3279,33 +3251,16 @@ index a254012..b830fd1 100644
  
      instances_t results{};
      for (const auto& [path, services] : objects)
-diff --git a/requester/utils/mapper.hpp b/requester/utils/mapper.hpp
-index c2b63e7..c1b0c86 100644
---- a/requester/utils/mapper.hpp
-+++ b/requester/utils/mapper.hpp
-@@ -24,7 +24,7 @@ namespace instances
- 
- /** Instances by path and hosting service. */
- using instances_t =
--    std::vector<std::tuple<sdbusplus::object_path, std::string>>;
-+    std::vector<std::tuple<sdbusplus::message::object_path, std::string>>;
- 
- /** Get instances by interface-type.
-  *
 diff --git a/tests/test_spdm_discovery.cpp b/tests/test_spdm_discovery.cpp
-index 25b208c..1d183e6 100644
+index 25b208c..ed6bcfd 100644
 --- a/tests/test_spdm_discovery.cpp
 +++ b/tests/test_spdm_discovery.cpp
-@@ -46,8 +46,8 @@ static ResponderInfo makeResponder(int id)
-         "/xyz/openbmc_project/mctp/endpoint/" + std::to_string(id);
+@@ -47,7 +47,7 @@ static ResponderInfo makeResponder(int id)
      std::string uuid = "test-uuid-" + std::to_string(id);
      uint8_t eid = static_cast<uint8_t>(id * 0x10);
--    return ResponderInfo{sdbusplus::object_path(path),
+     return ResponderInfo{sdbusplus::object_path(path),
 -                         MctpResponderInfo{eid, uuid}, TransportType::MCTP};
-+    return ResponderInfo{sdbusplus::message::object_path(path),
 +                         MctpResponderInfo{0, eid, uuid}, TransportType::MCTP};
  }
  
  // Helper: run a coroutine inside a temporary async context.
--- 
-2.54.0

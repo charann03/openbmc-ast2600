@@ -1,4 +1,4 @@
-From 9288fdd6c163baa0d52bd50f998c0ee0406fb55e Mon Sep 17 00:00:00 2001
+From 5c594a7ffe5a4029cc265fa6084b2a5d52eb2f7c Mon Sep 17 00:00:00 2001
 From: Ann Cheng <ann.cheng@arm.com>
 Date: Mon, 15 Sep 2025 14:19:59 +0800
 Subject: [PATCH] meta-evb: meta-evb-arm: Add Send Platform Error Record
@@ -23,10 +23,10 @@ Change-Id: I517ff7b520b7a08aff819c7dcb4fa3413cc3d4c9
  2 files changed, 136 insertions(+), 1 deletion(-)
 
 diff --git a/include/ipmid/api-types.hpp b/include/ipmid/api-types.hpp
-index 43e0a84..02ecf77 100644
+index 59f957d..8aa84e7 100644
 --- a/include/ipmid/api-types.hpp
 +++ b/include/ipmid/api-types.hpp
-@@ -346,6 +346,7 @@ constexpr Cmd cmdGetBootstrapAccoutCredential = 0x02;
+@@ -340,6 +340,7 @@ constexpr Cmd cmdGetDcmiConfigParameters = 0x13;
  #ifdef ARM_SBMR_SUPPORT
  namespace sbmr
  {

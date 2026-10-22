@@ -1,4 +1,4 @@
-SRCREV = "28834e0e6543e768006b0a0fb274f4463e532866"
+SRCREV = "fb09f3ae9fbde7712deea2dc864b2ef9335631d3"
 SRC_URI = "git://git.gitlab.arm.com/server_management/bmcweb.git;branch=fvp_devel;protocol=https"
 
 PACKAGECONFIG:append = " \
