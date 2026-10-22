@@ -9,5 +9,6 @@ EXTRA_OEMESON:append = " \
   -Dhttp2=disabled \
   -Dinsecure-enable-redfish-query=enabled \
   -Docp-ras-api=enabled \
+  -Dtls-profile=intermediate \
 "
 
