@@ -17,7 +17,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=e3fc50a88d0a364313df4b21ef20c29e"
 DEPENDS += "cli11"
 DEPENDS += "systemd"
 DEPENDS += "phosphor-ipmi-host"
-SRCREV = "d13c9c8ac4eb3138038146276103fda4ddbf8f84"
+SRCREV = "1d6c85f05a33ca91e8efabdb53b47fbb27b0eb27"
 PV = "1.0+git${SRCPV}"
 PR = "r1"
 
@@ -32,9 +32,8 @@ SYSTEMD_SERVICE:${PN} = " \
 inherit meson pkgconfig
 inherit systemd
 
-PACKAGECONFIG ??= "pam-authenticate rmcp-ping"
+PACKAGECONFIG ??= "rmcp-ping"
 PACKAGECONFIG[rmcp-ping] = "-Drmcp_ping=enabled,-Drmcp_ping=disabled"
-PACKAGECONFIG[pam-authenticate] = "-Dpam_authenticate=enabled,-Dpam_authenticate=disabled"
 
 EXTRA_OEMESON = " \
         -Dtests=disabled \

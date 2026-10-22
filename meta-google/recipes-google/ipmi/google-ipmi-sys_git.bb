@@ -22,7 +22,7 @@ RDEPENDS:${PN} += " \
   "
 
 SRC_URI = "git://github.com/openbmc/google-ipmi-sys;branch=master;protocol=https"
-SRCREV = "f4a8aa9fe83348aa492049f2e2a5359ec0d49fc1"
+SRCREV = "7c21d3ef22d208e9977e094df083f182d9909683"
 
 FILES:${PN} += "${libdir}/ipmid-providers"
 

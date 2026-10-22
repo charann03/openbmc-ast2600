@@ -11,7 +11,7 @@ DEPENDS = " \
     systemd \
 "
 
-SRCREV = "346bac865c76f1e059391d25cfc8d50ec28dbda9"
+SRCREV = "3dc41c91130cc018d5f550b4820fe482e5be697f"
 
 SRC_URI += "git://github.com/openbmc/platform-init.git;branch=master;protocol=https;branch=main"
 

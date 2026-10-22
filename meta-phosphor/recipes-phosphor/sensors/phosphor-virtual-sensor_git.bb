@@ -10,7 +10,7 @@ DEPENDS:append = "\
     phosphor-logging \
     sdbusplus \
 "
-SRCREV = "900ee39c244ff5f913781f002edb4ae0f3286cbe"
+SRCREV = "9f55e7769abc2216b5b789df7e3d9d9134b3f85f"
 PV = "0.1+git${SRCPV}"
 PR = "r1"
 

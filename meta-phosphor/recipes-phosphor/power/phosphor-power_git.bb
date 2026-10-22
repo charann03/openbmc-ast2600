@@ -28,18 +28,19 @@ ALLOW_EMPTY:${PN} = "1"
 SYSTEMD_PACKAGES = "${POWER_SERVICE_PACKAGES}"
 
 DEPENDS += " \
-         phosphor-logging \
-         ${PYTHON_PN}-sdbus++-native \
-         sdeventplus \
-         nlohmann-json \
-         cli11 \
-         i2c-tools \
+         ${PYTHON_PN}-mako-native \
          ${PYTHON_PN}-native \
          ${PYTHON_PN}-pyyaml-native \
+         ${PYTHON_PN}-sdbus++-native \
          ${PYTHON_PN}-setuptools-native \
-         ${PYTHON_PN}-mako-native \
          boost \
+         cli11 \
+         i2c-tools \
          libgpiod \
+         libpldm \
+         nlohmann-json \
+         phosphor-logging \
+         sdeventplus \
          "
 
 # The monitor packages use an org.open_power D-Bus interface and so
@@ -61,6 +62,7 @@ POWER_CONTROL_SVC = "phosphor-power-control.service"
 SYSTEMD_SERVICE:${PN}-chassis = "${CHASSIS_POWER_SVC}"
 SYSTEMD_SERVICE:${PN}-sequencer = "${SEQ_MONITOR_SVC} ${SEQ_PGOOD_SVC}"
 SYSTEMD_SERVICE:${PN}-monitor = "${@bb.utils.contains('PACKAGECONFIG', 'monitor', '${PSU_MONITOR_TMPL}', '', d)}"
+SYSTEMD_AUTO_ENABLE:${PN}-monitor = "disable"
 SYSTEMD_SERVICE:${PN}-psu-monitor = "${@bb.utils.contains('PACKAGECONFIG', 'monitor-ng', '${PSU_MONITOR_SVC}', '', d)}"
 SYSTEMD_SERVICE:${PN}-regulators = "${REGS_SVC} ${REGS_CONF_SVC} ${REGS_MON_ENA_SVC} ${REGS_MON_DIS_SVC}"
 SYSTEMD_SERVICE:${PN}-control = "${POWER_CONTROL_SVC}"

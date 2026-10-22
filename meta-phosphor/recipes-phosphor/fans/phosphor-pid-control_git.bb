@@ -17,7 +17,7 @@ DEPENDS += "cli11"
 DEPENDS += "boost"
 # We depend on this to be built first so we can build our providers.
 DEPENDS += "phosphor-ipmi-host"
-SRCREV = "42f4575772866d4d6585b2a3efb5494d62a6550b"
+SRCREV = "b2a20e36afc4a7dd78a495e40d62ef9f6fb329be"
 PV = "0.1+git${SRCPV}"
 PR = "r1"
 

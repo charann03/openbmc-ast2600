@@ -14,7 +14,7 @@ DEPENDS = " \
     ${@bb.utils.contains('PTEST_ENABLED', '1', 'gtest', '', d)} \
     ${@bb.utils.contains('PTEST_ENABLED', '1', 'gmock', '', d)} \
 "
-SRCREV = "40c288a6672019b1b4124e0a6528ebb49ddc3a52"
+SRCREV = "300495d5472895ec1683312c864b8d6e3ed9847b"
 PV = "1.0+git${SRCPV}"
 
 SRC_URI = "git://github.com/openbmc/bmcweb.git;branch=master;protocol=https"
@@ -32,6 +32,7 @@ PACKAGECONFIG ??= " \
     http-zstd \
     kvm \
     mutual-tls-auth \
+    redfish-allow-rotational-fans \
     redfish-bmc-journal \
     redfish-oem-manager-fan-data \
     vm-websocket \
@@ -43,6 +44,7 @@ PACKAGECONFIG[insecure-redfish-expand] = "-Dinsecure-enable-redfish-query=enable
 PACKAGECONFIG[kvm] = "-Dkvm=enabled,-Dkvm=disabled"
 PACKAGECONFIG[mutual-tls-auth] = "-Dmutual-tls-auth=enabled,-Dmutual-tls-auth=disabled"
 PACKAGECONFIG[redfish-allow-deprecated-power-thermal] = "-Dredfish-allow-deprecated-power-thermal=enabled,-Dredfish-allow-deprecated-power-thermal=disabled"
+PACKAGECONFIG[redfish-allow-rotational-fans] = "-Dredfish-allow-rotational-fans=enabled, -Dredfish-allow-rotational-fans=disabled"
 PACKAGECONFIG[redfish-bmc-journal] = "-Dredfish-bmc-journal=enabled,-Dredfish-bmc-journal=disabled"
 PACKAGECONFIG[redfish-cpu-log] = "-Dredfish-cpu-log=enabled,-Dredfish-cpu-log=disabled"
 PACKAGECONFIG[redfish-dbus-log] = "-Dredfish-dbus-log=enabled,-Dredfish-dbus-log=disabled"
@@ -64,7 +66,7 @@ EXTRA_OEMESON = " \
 
 do_install_ptest() {
         install -d ${D}${PTEST_PATH}/test
-        cp -rf ${B}/*_test ${D}${PTEST_PATH}/test/
+        cp -rf ${B}/test/*_test ${D}${PTEST_PATH}/test/
 }
 
 RDEPENDS:${PN} += " \

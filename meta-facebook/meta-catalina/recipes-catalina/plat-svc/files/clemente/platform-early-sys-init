@@ -104,7 +104,12 @@ rebind_hsc_lm5066i()
 }
 
 # Enable standby power and bind i2c components
-/usr/libexec/plat-svc/standby-power-enable
+echo "Attempting to enable standby power..."
+if /usr/libexec/plat-svc/standby-power-enable; then
+    echo "Standby power enable successful."
+else
+    echo "Error: Standby power enable failed."
+fi
 
 # Workaround
 # rebind Interposer i2c mux
@@ -135,9 +140,5 @@ config_hsc
 # rebind LM5066i
 rebind_hsc_lm5066i lm25066 1-0012
 rebind_hsc_lm5066i lm25066 1-0014
-
-# Enable SMAs
-set_gpio "MCU_RST_N" 1
-set_gpio "SEC_MCU_RST_N" 1
 
 exit 0

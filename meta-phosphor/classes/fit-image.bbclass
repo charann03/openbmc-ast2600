@@ -1,5 +1,7 @@
 inherit uboot-config
 
+UBOOT_ARCH = "${@oe.kernel.map_uboot_arch(d)}"
+
 CONVERSIONTYPES += "fitImage"
 
 CONVERSION_CMD:fitImage = "run_assemble_fitimage ${IMAGE_NAME}.${type}"
@@ -35,6 +37,8 @@ uboot_prep_kimage() {
             gzip -9 linux.bin
         elif [ "${linux_comp}" = "lzo" ] ; then
             lzop -9 linux.bin
+        elif [ "${linux_comp}" = "lzma" ] ; then
+            xz --format=lzma -f -6 linux.bin
         fi
         mv -f "linux.bin${linux_suffix}" linux.bin
     fi

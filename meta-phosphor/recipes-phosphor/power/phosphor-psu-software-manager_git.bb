@@ -10,7 +10,7 @@ DEPENDS = " \
          sdbusplus \
          openssl \
          "
-SRCREV = "eab6742fc7b22b653e46939799780fb39435454b"
+SRCREV = "548daeecd89285ee2b94a6ce6e361d27f62664ff"
 PV = "1.0+git${SRCPV}"
 PR = "r1"
 

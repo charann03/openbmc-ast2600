@@ -11,24 +11,23 @@ PACKAGECONFIG:append = " \
 
 SRC_URI:append = " \
     file://cable-config.json \
-    file://wait-cable-inventory \
-    file://wait-inventory.conf \
+    file://wait-host0-state-ready.conf \
     "
 
-inherit obmc-phosphor-systemd
-RDEPENDS:${PN}:append = " bash jq"
+FILES:${PN} += "${systemd_system_unitdir}/xyz.openbmc_project.psusensor.service.d/wait-host0-state-ready.conf"
+FILES:${PN} += "${systemd_system_unitdir}/xyz.openbmc_project.hwmontempsensor.service.d/wait-host0-state-ready.conf"
 
-SYSTEMD_SERVICE:${PN}:append = " xyz.openbmc_project.cablemonitor.service"
-SYSTEMD_OVERRIDE:${PN}:append = " \
-    wait-inventory.conf:xyz.openbmc_project.cablemonitor.service.d/wait-inventory.conf \
-    "
+do_install:append() {
+    install -d ${D}${systemd_system_unitdir}/xyz.openbmc_project.psusensor.service.d
+    install -m 0644 ${UNPACKDIR}/wait-host0-state-ready.conf \
+        ${D}${systemd_system_unitdir}/xyz.openbmc_project.psusensor.service.d/wait-host0-state-ready.conf
 
-do_install:append:() {
+    install -d ${D}${systemd_system_unitdir}/xyz.openbmc_project.hwmontempsensor.service.d
+    install -m 0644 ${UNPACKDIR}/wait-host0-state-ready.conf \
+        ${D}${systemd_system_unitdir}/xyz.openbmc_project.hwmontempsensor.service.d/wait-host0-state-ready.conf
+
     if ${@bb.utils.contains('PACKAGECONFIG', 'cablemonitor', 'true', 'false', d)}; then
         install -d ${D}/var/lib/cablemonitor
         install -m 0755 ${UNPACKDIR}/cable-config.json ${D}/var/lib/cablemonitor/cable-config.json
-
-        install -d ${D}${libexecdir}/cablemonitor
-        install -m 0755 ${UNPACKDIR}/wait-cable-inventory ${D}${libexecdir}/cablemonitor/
     fi
 }

@@ -8,7 +8,7 @@ DEPENDS = " \
     "
 
 PV = "1.0+git${SRCPV}"
-SRCREV = "d18aeac8a3e5fcaaba1bd0cb15eb25dffb1dfc00"
+SRCREV = "3a81ccbd9dc7ae9cce4b3082dd60928b9fe3163e"
 
 SRC_URI = "git://github.com/openbmc/libcper.git;protocol=https;branch=main"
 

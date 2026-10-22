@@ -13,17 +13,18 @@ SRC_URI += " \
 
 S = "${UNPACKDIR}"
 
-DEPENDS += "test-sh"
+DEPENDS += "test-sh gbmc-net-common"
 
 RDEPENDS:${PN} += " \
   bash \
+  gbmc-net-common \
   iproute2 \
   "
 
 SYSTEMD_SERVICE:${PN} += "gbmc-ip-monitor.service"
 
 do_compile() {
-  SYSROOT="$PKG_CONFIG_SYSROOT_DIR" bash gbmc-ip-monitor-test.sh || exit
+  SYSROOT="${STAGING_DIR_HOST}" bash gbmc-ip-monitor-test.sh || exit
 }
 
 do_install:append() {

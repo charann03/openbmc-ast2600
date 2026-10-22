@@ -27,3 +27,15 @@ OBMC_IMAGE_EXTRA_INSTALL:append = " \
     phosphor-state-manager \
 "
 
+# Monitor GPIOs on the system and trigger actions.
+OBMC_IMAGE_EXTRA_INSTALL:append = " \
+    phosphor-gpio-monitor \
+"
+
+OBMC_IMAGE_EXTRA_INSTALL:append = " \
+    phosphor-modbus \
+"
+
+OBMC_IMAGE_EXTRA_INSTALL:append = " \
+    ina230-shunt-fix \
+"
