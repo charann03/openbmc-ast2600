@@ -21,6 +21,7 @@ SYSTEMD_SERVICE:${PN} += "mctp-local.service"
 FILES:${PN}:append = " \
     ${sysconfdir}/mctpd.conf \
     ${systemd_system_unitdir}/mctpd.service.d/cap-net-raw.conf \
+    ${bindir}/*.sh \
 "
 
 do_install:append() {
