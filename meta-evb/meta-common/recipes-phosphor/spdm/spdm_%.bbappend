@@ -6,5 +6,6 @@ SRC_URI += " \
     file://0002-requester-Cache-signed-measurement-evidence.patch \
     file://0003-spdmd-export-runtime-MCTP-endpoint-discovery-over-D-.patch \
     file://0004-requester-Include-VCA-in-signed-measurements.patch \
+    file://0005-requester-Export-PEM-certificate-chains-leaf-first.patch \
 "
 

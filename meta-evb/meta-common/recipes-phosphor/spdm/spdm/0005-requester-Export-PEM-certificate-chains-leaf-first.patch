@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sahil Kaushal <sahil.kaushal@arm.com>
+Date: Thu, 22 Oct 2026 10:00:00 -0500
+Subject: [PATCH] requester: Export PEM certificate chains leaf first
+
+The DER-to-PEM conversion preserves SPDM's issuer-first certificate order.
+With this export, Redfish Tacklebox 3.5.2 getsignedmeasurements --verify
+fails for our responder with:
+
+  Failed to verify the certificate chain: unable to get local issuer certificate
+
+DSP0268 v2026.2, section 6.19.5.2.1, defines PEMchain with the leaf before
+its issuing CA certificates. DSP0274 v1.4.1, section 10.7, instead
+defines SPDM chains with each issuer before the certificate it signs.
+Converting the encoding alone does not satisfy the Redfish ordering.
+
+Parse the certificates in their original order, then write them as PEM in
+reverse order. This corrects both exported PEM properties and places the
+measurement-signing certificate first. Raw SPDM buffers and certificate
+validation remain unchanged.
+
+References:
+  DSP0268 v2026.2, section 6.19.5.2.1, PEMchain:
+  https://www.dmtf.org/sites/default/files/standards/documents/DSP0268_2026.2.pdf
+  DSP0274 v1.4.1, section 10.7, Certificates and certificate chains:
+  https://www.dmtf.org/sites/default/files/standards/documents/DSP0274_1.4.1.pdf
+
+Upstream-Status: Pending
+
+Fixes: 473c8c753ff8 ("requester: Add MCTP SPDM sessions")
+Signed-off-by: Sahil Kaushal <sahil.kaushal@arm.com>
+---
+ requester/dbus_responder.cpp | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/requester/dbus_responder.cpp b/requester/dbus_responder.cpp
+--- a/requester/dbus_responder.cpp
++++ b/requester/dbus_responder.cpp
+@@ -21,6 +21,8 @@
+ #include <memory>
+ #include <sstream>
+ #include <stdexcept>
++#include <utility>
++#include <vector>
+ 
+ namespace spdm
+ {
+@@ -251,7 +253,7 @@
+ }
+ 
+ /**
+- * @brief Convert an SPDM certificate chain buffer to PEM certificates.
++ * @brief Convert an SPDM certificate chain buffer to leaf-first PEM certificates.
+  */
+ std::string certificateChainToPem(const std::vector<uint8_t>& certChain,
+                                   uint32_t baseHashAlgo)
+@@ -272,6 +274,7 @@
+         throw std::runtime_error("Failed to allocate certificate BIO");
+     }
+ 
++    std::vector<std::unique_ptr<X509, decltype(&X509_free)>> certificates;
+     while (remaining > 0)
+     {
+         const unsigned char* before = cursor;
+@@ -282,12 +285,17 @@
+             throw std::runtime_error("Failed to parse SPDM certificate DER");
+         }
+ 
+-        if (PEM_write_bio_X509(bio.get(), cert.get()) != 1)
++        certificates.push_back(std::move(cert));
++        remaining -= static_cast<long>(cursor - before);
++    }
++
++    // SPDM carries issuers first; Redfish PEMchain requires the leaf first.
++    for (auto cert = certificates.rbegin(); cert != certificates.rend(); ++cert)
++    {
++        if (PEM_write_bio_X509(bio.get(), cert->get()) != 1)
+         {
+             throw std::runtime_error("Failed to encode SPDM certificate PEM");
+         }
+-
+-        remaining -= static_cast<long>(cursor - before);
+     }
+ 
+     char* pemData = nullptr;
