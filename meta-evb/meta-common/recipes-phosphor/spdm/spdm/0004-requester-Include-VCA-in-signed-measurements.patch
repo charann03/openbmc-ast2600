@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sahil Kaushal <sahil.kaushal@arm.com>
+Date: Tue, 20 Oct 2026 11:36:41 -0500
+Subject: [PATCH] requester: Include VCA in signed measurements
+
+The exported evidence currently starts at GET_MEASUREMENTS and omits the
+negotiation transcript. Redfish Tacklebox 3.5.2 expects GET_VERSION first
+when decoding evidence from our SPDM 1.3 responder, and reports:
+
+  Invalid GET_VERSION request code: 0xE0
+
+DSP0268 v2026.2, section 6.25.4.1, explicitly requires SignedMeasurements
+for SPDM 1.2, 1.3 and 1.4 to include VCA before the measurement exchanges.
+DSP0274 v1.4.1, section 10.1.1, defines VCA as the Version, Capabilities
+and Algorithms negotiation messages.
+
+Remember the message-log length after connection negotiation, then
+prepend those VCA bytes to the measurement exchange exported over D-Bus.
+Reject missing or truncated logs rather than exporting incomplete
+evidence. The responder's measurement bytes and signature are unchanged.
+
+References:
+  DSP0268 v2026.2, section 6.25.4.1, SignedMeasurements:
+  https://www.dmtf.org/sites/default/files/standards/documents/DSP0268_2026.2.pdf
+  DSP0274 v1.4.1, section 10.1.1, Negotiated state preamble:
+  https://www.dmtf.org/sites/default/files/standards/documents/DSP0274_1.4.1.pdf
+
+Upstream-Status: Pending
+
+Fixes: 8de5efd0bf34 ("requester: Cache signed measurement evidence")
+Signed-off-by: Sahil Kaushal <sahil.kaushal@arm.com>
+---
+ requester/spdm_requester.cpp | 29 ++++++++++++++++++++++++++---
+ requester/spdm_requester.hpp |  2 ++
+ 2 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/requester/spdm_requester.cpp b/requester/spdm_requester.cpp
+index 1227625..76b64e2 100644
+--- a/requester/spdm_requester.cpp
++++ b/requester/spdm_requester.cpp
+@@ -566,6 +566,16 @@ uint32_t SPDMRequester::createSession(uint8_t slotId)
+ 
+     checkStatus(libspdm_init_connection(context(), false),
+                 "libspdm_init_connection");
++
++#if LIBSPDM_ENABLE_MSG_LOG
++    vcaTranscriptSize = libspdm_get_msg_log_size(context());
++    if (vcaTranscriptSize == 0 ||
++        (libspdm_get_msg_log_status(context()) &
++         LIBSPDM_MSG_LOG_STATUS_BUFFER_FULL) != 0)
++    {
++        throw std::runtime_error("SPDM VCA transcript is unavailable");
++    }
++#endif
+ 
+     /* Pull the selected slot before authenticating session traffic. */
+     getResponderCertificate(slotId);
+@@ -816,17 +826,30 @@ SPDMMeasurementResult SPDMRequester::getSignedMeasurements(
+     {
+         throw std::runtime_error("SPDM message log buffer is full");
+     }
++    if (vcaTranscriptSize == 0 ||
++        vcaTranscriptSize > msgLogSizeBefore)
++    {
++        throw std::runtime_error("SPDM VCA transcript is unavailable");
++    }
+ 
+     /*
+      * Temporary workaround: libspdm_get_measurement_ex() verifies the
+      * measurement signature but does not expose it through its public API.
+-     * Use only the decoded MEASUREMENTS bytes appended for this call. If
+-     * libspdm changes the logged response layout, parsing fails explicitly.
++     * Use the decoded MEASUREMENTS bytes appended for this call. If libspdm
++     * changes the logged response layout, parsing fails explicitly.
+      */
+     std::span<const uint8_t> msgLogDelta(
+         msgLogBuffer.data() + msgLogSizeBefore,
+         msgLogSizeAfter - msgLogSizeBefore);
+-    result.signedMeasurements.assign(msgLogDelta.begin(), msgLogDelta.end());
++
++    /* SPDM 1.2+ Redfish evidence is VCA followed by this exchange. */
++    result.signedMeasurements.reserve(vcaTranscriptSize +
++                                      msgLogDelta.size());
++    result.signedMeasurements.insert(result.signedMeasurements.end(),
++                                     msgLogBuffer.begin(),
++                                     msgLogBuffer.begin() + vcaTranscriptSize);
++    result.signedMeasurements.insert(result.signedMeasurements.end(),
++                                     msgLogDelta.begin(), msgLogDelta.end());
+     result.signature =
+         extractMeasurementSignature(msgLogDelta, negotiatedInfo.baseAsymAlgo);
+ #else
+diff --git a/requester/spdm_requester.hpp b/requester/spdm_requester.hpp
+index 455a8e3..14ca819 100644
+--- a/requester/spdm_requester.hpp
++++ b/requester/spdm_requester.hpp
+@@ -262,6 +262,8 @@ class SPDMRequester
+     std::array<std::vector<uint8_t>, 8> certificateChains;
+     std::array<std::vector<uint8_t>, 8> certificateDigests;
+     std::vector<uint8_t> msgLogBuffer;
++    // Size of GET_VERSION through NEGOTIATE_ALGORITHMS request/response data.
++    size_t vcaTranscriptSize = 0;
+     SPDMResponseErrorInfo responseError;
+     std::string lastTransportError;
+     uint32_t sessionId = 0;
+-- 
+2.54.0
+
