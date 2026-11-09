@@ -10,7 +10,7 @@ FVP_CONFIG[bp.virtio_net.hostbridge.interfaceName] = "RedfishHI"
 
 # Second Ethernet controller
 FVP_CONFIG[bp.smsc_91c111.enabled] = "1"
-FVP_CONFIG[bp.hostbridge.userNetPorts] = "4222=22,4223=443,4224=80"
+FVP_CONFIG[bp.hostbridge.userNetPorts] = "4222=22,4223=443,4224=80,4225=2200"
 FVP_CONFIG[bp.virtio_net.enabled] = "1"
 
 # Disable dc4 device for uart 1-3
