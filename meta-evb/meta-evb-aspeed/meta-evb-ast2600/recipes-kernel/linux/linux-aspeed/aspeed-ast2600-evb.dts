@@ -346,7 +346,7 @@
 				#address-cells = <1>;
 				#size-cells = <0>;
 				temp-sensor@48 {
-					compatible = "ti,tmp102";
+					compatible = "national,lm75";
 					reg = <0x48>;
 				};
 			};
